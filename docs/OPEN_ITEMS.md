@@ -17,3 +17,4 @@
 | 13 | Address field 2027 ("Service and Billing address") exposes only `service_*` metas for editing. When the service address changes, should billing change too? | TPV360 team | Address edits | service only |
 | 14 | Nicknames (Chris / Christopher, Kate / Katherine): we ask to spell. Accept known nicknames? | Compliance | none | spell |
 | 15 | Is Agent ID case-sensitive? Test the capture with `--agent A1309` | You | none | sent as given, uppercase in read-back |
+| 16 | Transcripts: should we keep call transcripts, where, and for how long? Default: off | Compliance | none | off |
