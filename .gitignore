@@ -221,3 +221,6 @@ __marimo__/
 
 # Node.js (client/)
 .vscode/
+
+# DATA_DIR. Call records stay on the host; transcripts may contain PI.
+/data/

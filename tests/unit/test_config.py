@@ -66,6 +66,8 @@ def test_defaults_match_env_example(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.redis_url == "redis://localhost:6379/0"
     assert settings.redis_call_ttl_seconds == 3600
     assert settings.data_dir == Path("./data")
+    assert settings.data_retention_days == 30
+    assert settings.record_transcripts is False
     assert settings.log_level == "INFO"
     assert settings.twilio_auth_token.get_secret_value() == ""
 
@@ -83,6 +85,8 @@ def test_env_overrides_json_policy_and_helpers(monkeypatch: pytest.MonkeyPatch) 
         COMMIT_MODE="PROGRESSIVE",
         LOG_LEVEL="debug",
         PUBLIC_HOST="https://claire.example.com/",
+        RECORD_TRANSCRIPTS="true",
+        DATA_RETENTION_DAYS="14",
     )
     assert settings.tpv360_disposition_policy_approved is True
     assert settings.tpv360_disposition_policy == {
@@ -91,6 +95,8 @@ def test_env_overrides_json_policy_and_helpers(monkeypatch: pytest.MonkeyPatch) 
     }
     assert settings.address_required_parts == ("street", "state", "zip")
     assert settings.commit_mode == "progressive"
+    assert settings.record_transcripts is True
+    assert settings.data_retention_days == 14
     assert settings.log_level == "DEBUG"
     assert settings.public_host == "claire.example.com"
     policy = disposition_policy(settings)

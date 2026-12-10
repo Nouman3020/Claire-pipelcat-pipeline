@@ -158,6 +158,8 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     redis_call_ttl_seconds: int = Field(default=3600, ge=1)
     data_dir: Path = Path("./data")
+    data_retention_days: int = Field(default=30, ge=1)
+    record_transcripts: bool = False
     log_level: Annotated[str, BeforeValidator(_log_level)] = "INFO"
 
     def __init__(self, **data: Any) -> None:
