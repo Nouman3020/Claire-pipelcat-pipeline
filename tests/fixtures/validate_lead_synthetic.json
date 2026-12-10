@@ -1,94 +1,218 @@
 {
-  "_comment": "SYNTHETIC fixture built from the handover's documented shape (section 4). Replace or extend with a captured, redacted response in Phase 3 (tests/fixtures/captured/).",
+  "_comment": "SYNTHETIC fixture in the REAL validate-lead shape (see validate_lead_real.json), extended with question_conditions (assumed shape, not seen yet) to cover conditional questions.",
   "status": "success",
   "isValid": true,
   "parentLeadId": 9001,
   "questions": [
     {
-      "leadId": 5001, "questionId": 1,
+      "leadId": 5001,
+      "questionId": 1,
       "question": "This call is recorded for quality and verification purposes.",
-      "positive_ans": "", "negative_ans": "",
-      "is_editable": 0, "continue_on_negative_answer": 1,
-      "question_type": "statement", "condition_operator": "AND",
-      "question_conditions": [], "editable_field_details": []
-    },
-    {
-      "leadId": 5001, "questionId": 2,
-      "question": "Can you please state your full name?",
-      "positive_ans": "Verified", "negative_ans": "Not Verified",
-      "is_editable": 0, "continue_on_negative_answer": 0,
-      "question_type": "open_ended", "condition_operator": "AND",
+      "positive_ans": "",
+      "negative_ans": "",
+      "is_editable": 0,
+      "continue_on_negative_answer": 1,
+      "question_type": "statement",
+      "condition_operator": "AND",
       "question_conditions": [],
-      "editable_field_details": [{"field_id": 11, "label": "Customer Name", "meta_key": "value", "tag": "[CUSTOMER_NAME]"}]
-    },
-    {
-      "leadId": 5001, "questionId": 3,
-      "question": "Can you please state your service address?",
-      "positive_ans": "Verified", "negative_ans": "Not Verified",
-      "is_editable": 0, "continue_on_negative_answer": 0,
-      "question_type": "open_ended", "condition_operator": "AND",
-      "question_conditions": [], "editable_field_details": []
-    },
-    {
-      "leadId": 5001, "questionId": 4,
-      "question": "Is your email address [EMAIL]?",
-      "positive_ans": "Yes", "negative_ans": "No",
-      "is_editable": 1, "continue_on_negative_answer": 1,
-      "question_type": "yes_no", "condition_operator": "AND",
-      "question_conditions": [],
-      "editable_field_details": [{"field_id": 21, "label": "Email", "meta_key": "value", "tag": "[EMAIL]"}]
-    },
-    {
-      "leadId": 5001, "questionId": 5,
-      "question": "Do you authorize the switch to the [TERM -> ELECTRIC] month plan at [RATE] per kilowatt hour?",
-      "positive_ans": "Yes", "negative_ans": "No",
-      "is_editable": 0, "continue_on_negative_answer": 0,
-      "question_type": "yes_no", "condition_operator": "AND",
-      "question_conditions": [], "editable_field_details": []
-    },
-    {
-      "leadId": 5001, "questionId": 6,
-      "question": "Would you like paperless billing?",
-      "positive_ans": "Yes", "negative_ans": "No",
-      "is_editable": 0, "continue_on_negative_answer": 1,
-      "question_type": "yes_no", "condition_operator": "AND",
-      "question_conditions": [], "editable_field_details": []
-    },
-    {
-      "leadId": 5001, "questionId": 7,
-      "question": "Can we send your bills to [EMAIL]?",
-      "positive_ans": "Yes", "negative_ans": "No",
-      "is_editable": 0, "continue_on_negative_answer": 1,
-      "question_type": "yes_no", "condition_operator": "AND",
-      "question_conditions": [{"leadId": 5001, "questionId": 6, "answer": "Yes"}],
       "editable_field_details": []
     },
     {
-      "leadId": 5001, "questionId": 8,
+      "leadId": 5001,
+      "questionId": 2,
+      "question": "Can you please state your full name? ([CUSTOMER_NAME])",
+      "positive_ans": "Verified",
+      "negative_ans": "Not Verified",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended",
+      "condition_operator": "AND",
+      "question_conditions": [],
+      "editable_field_details": []
+    },
+    {
+      "leadId": 5001,
+      "questionId": 3,
+      "question": "Can you please state your service address? ([SERVICE_ADDRESS])",
+      "positive_ans": "Verified",
+      "negative_ans": "Not Verified",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended",
+      "condition_operator": "AND",
+      "question_conditions": [],
+      "editable_field_details": []
+    },
+    {
+      "leadId": 5001,
+      "questionId": 4,
+      "question": "Is your email address [EMAIL]?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 1,
+      "continue_on_negative_answer": 1,
+      "question_type": "yes_no",
+      "condition_operator": "AND",
+      "question_conditions": [],
+      "editable_field_details": [
+        {
+          "field_id": 21,
+          "field_label": "Email",
+          "field_meta_details": [
+            {
+              "meta_key": "value",
+              "meta_value": "priya@gmail.com"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "leadId": 5001,
+      "questionId": 5,
+      "question": "Do you authorize the switch to the [TERM -> ELECTRIC] month plan at [RATE] per kilowatt hour?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no",
+      "condition_operator": "AND",
+      "question_conditions": [],
+      "editable_field_details": []
+    },
+    {
+      "leadId": 5001,
+      "questionId": 6,
+      "question": "Would you like paperless billing?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 1,
+      "question_type": "yes_no",
+      "condition_operator": "AND",
+      "question_conditions": [],
+      "editable_field_details": []
+    },
+    {
+      "leadId": 5001,
+      "questionId": 7,
+      "question": "Can we send your bills to [EMAIL]?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 1,
+      "question_type": "yes_no",
+      "condition_operator": "AND",
+      "question_conditions": [
+        {
+          "leadId": 5001,
+          "questionId": 6,
+          "answer": "Yes"
+        }
+      ],
+      "editable_field_details": []
+    },
+    {
+      "leadId": 5001,
+      "questionId": 8,
       "question": "Do you agree to the terms explained to you today?",
-      "positive_ans": "Yes", "negative_ans": "No",
-      "is_editable": 0, "continue_on_negative_answer": 0,
-      "question_type": "yes_no", "condition_operator": "AND",
-      "question_conditions": [], "editable_field_details": []
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no",
+      "condition_operator": "AND",
+      "question_conditions": [],
+      "editable_field_details": []
     }
   ],
   "dispositions": {
-    "verified": [{"id": 279, "description": "Verified"}],
-    "decline": [
-      {"id": 301, "description": "Customer declined"},
-      {"id": 302, "description": "Lead declined by Agent"}
+    "verified": [
+      {
+        "id": 279,
+        "type": "verified",
+        "description": "Verified"
+      }
     ],
-    "hangup": [{"id": 310, "description": "Customer hung up"}]
+    "decline": [
+      {
+        "id": 301,
+        "type": "decline",
+        "description": "Customer declined"
+      },
+      {
+        "id": 302,
+        "type": "decline",
+        "description": "Lead declined by Agent"
+      }
+    ],
+    "hangup": [
+      {
+        "id": 310,
+        "type": "hangup",
+        "description": "Customer hung up"
+      }
+    ]
   },
   "tags": {
     "5001": {
       "[TERM -> ELECTRIC]": "12",
       "[RATE]": "11.9 cents",
       "enrollment_tags": {
-        "[CUSTOMER_NAME]": {"field_id": 11, "label": "Customer Name", "meta_key": "value", "value": "Priya Sharma"},
-        "[SERVICE_ADDRESS]": {"field_id": 12, "label": "Service Address", "meta_key": "value", "value": "123 Main Street, Apt 4, Springfield, IL 62701"},
-        "[EMAIL]": {"field_id": 21, "label": "Email", "meta_key": "value", "value": "priya@gmail.com"},
-        "[PHONE]": {"field_id": 22, "label": "Phone", "meta_key": "value", "value": "+1 217 555 0123"}
+        "[CUSTOMER_NAME]": {
+          "field_id": 11,
+          "label": "Customer Name",
+          "value": "Priya Sharma",
+          "field_details": [
+            {
+              "meta_key": "first_name",
+              "meta_value": "Priya"
+            },
+            {
+              "meta_key": "last_name",
+              "meta_value": "Sharma"
+            }
+          ]
+        },
+        "[SERVICE_ADDRESS]": {
+          "field_id": 12,
+          "label": "Service Address",
+          "value": "123 Main Street, Apt 4, Springfield, IL 62701",
+          "field_details": [
+            {
+              "meta_key": "service_address_1",
+              "meta_value": "123 Main Street"
+            },
+            {
+              "meta_key": "service_address_2",
+              "meta_value": "Apt 4"
+            },
+            {
+              "meta_key": "service_city",
+              "meta_value": "Springfield"
+            },
+            {
+              "meta_key": "service_state",
+              "meta_value": "IL"
+            },
+            {
+              "meta_key": "service_zipcode",
+              "meta_value": "62701"
+            }
+          ]
+        },
+        "[EMAIL]": {
+          "field_id": 21,
+          "label": "Email",
+          "meta_key": "value",
+          "value": "priya@gmail.com"
+        },
+        "[PHONE]": {
+          "field_id": 22,
+          "label": "Phone",
+          "meta_key": "value",
+          "value": "+1 217 555 0123"
+        }
       }
     }
   },

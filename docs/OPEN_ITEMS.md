@@ -3,13 +3,17 @@
 | # | Item | Owner | Blocks | Default until answered |
 | --- | --- | --- | --- | --- |
 | 1 | Exact URL of the vendor's "call-events" request (Postman) vs. today's `/api/ai-agent/save-call-event` | TPV360 team | Phase 2 live calls | `TPV360_CALL_EVENTS_PATH=/api/ai-agent/save-call-event` |
-| 2 | A real validate-lead response (test Client ID, Agent ID, Lead Reference on newdev) to confirm the shapes of `question_conditions`, `editable_field_details`, `dispositions`, `question_type` values | You + TPV360 team | Phase 2 | synthetic fixture |
-| 3 | Approved disposition mapping for decline and customer hang-up | TPV360 / ops | Declines and hang-ups being finalised | only verified can be finalised; others flagged |
+| 2 | Real validate-lead captured (client 161) and the core updated to it. Still unseen: `question_conditions` (no conditional question in that script). Capture one script that has conditions | You + TPV360 team | Conditional scripts | assumed shape `[{leadId, questionId, answer}]` |
+| 3 | Disposition policy. Decline = `Declined by customer` (281), never `Lead declined by Agent` (263). Customer hang-up: is `Call Disconnected by Agent` (262) the one to use? | TPV360 / ops | Hang-ups being finalised | decline approved; hang-up not finalised (flagged) |
 | 4 | Which answer literal to save after a successful correction (we save `positive_ans`) | TPV360 team | none | `positive_ans` |
-| 5 | `metaKey` for edit-tag when meta_key is "value" (we send the label slug, e.g. "email", as the current backend does) | TPV360 team | edit-tag on fields other than email | label slug |
+| 5 | `metaKey` for edit-tag when meta_key is "value" (we send the label slug: `email`, `account_number`, as the current backend does for email) | TPV360 team | Account number edits | label slug |
 | 6 | Unclear answers after 3 tries: negative (current), or end without writing? | Compliance | none | negative + flag |
 | 7 | Caller says they refuse to continue: decline disposition, or incomplete? | Compliance | none | incomplete + flag |
 | 8 | Lead Reference format (letters, digits, dashes, case) for normalisation | TPV360 team | none | uppercase letters, digits, dashes |
 | 9 | Where callers are (country), to choose the AWS region | You | Production | `us-east-1` |
 | 10 | `COMMIT_MODE=progressive` (save answers during the call, faster finish) acceptable? | TPV360 team | none | `finalize` |
 | 11 | Rotate the Twilio auth token and Deepgram / Ultravox keys that were in the handover PDF | You | Production | rotate before go-live |
+| 12 | Saved question text: we save the rendered spoken text with the agent hint removed. Does TPV360 want the hint kept? | TPV360 team | none | hint removed |
+| 13 | Address field 2027 ("Service and Billing address") exposes only `service_*` metas for editing. When the service address changes, should billing change too? | TPV360 team | Address edits | service only |
+| 14 | Nicknames (Chris / Christopher, Kate / Katherine): we ask to spell. Accept known nicknames? | Compliance | none | spell |
+| 15 | Is Agent ID case-sensitive? Test the capture with `--agent A1309` | You | none | sent as given, uppercase in read-back |

@@ -162,9 +162,9 @@ def test_full_correction_flow_calls_edit_tag_after_permission(engine):
     assert step.say == P.PERMISSION.format(label="email", value=spelled)
     step = engine.handle(YES)
     assert step.say == P.HOLD_EDIT and step.expect == Expect.NONE
-    assert step.edit == EditTagRequest(
-        lead_id=5001, field_id=21, meta_key="email", value="priya.s@yahoo.com"
-    )
+    assert step.edits == [
+        EditTagRequest(lead_id=5001, field_id=21, meta_key="email", value="priya.s@yahoo.com")
+    ]
     with pytest.raises(RuntimeError):
         engine.handle(YES)  # must wait for the edit result
     step = engine.on_edit_result(True)

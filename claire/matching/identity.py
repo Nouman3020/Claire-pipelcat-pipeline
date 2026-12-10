@@ -6,7 +6,7 @@ import re
 
 from dateutil import parser as dateparser
 
-from claire.speech import _DIGIT_WORDS
+from claire.speech import _DIGIT_WORDS, alnum, clean_id
 
 _EMAIL_WORDS = [
     (r"\s+at\s+", "@"),
@@ -59,3 +59,10 @@ def match_dob(record: str, heard: str) -> bool:
     except (ValueError, OverflowError, TypeError):
         return False
     return a == b
+
+
+def match_account(record: str, heard: str) -> bool:
+    """Account numbers: same letters and digits, ignoring dashes, spaces and case.
+    Spoken digit words are understood ("five six three ...")."""
+    spoken = clean_id(heard, re.compile(r"^[A-Z0-9]+$")) or heard
+    return bool(alnum(record)) and alnum(record) == alnum(spoken)

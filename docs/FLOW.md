@@ -26,9 +26,9 @@ Two stages on one call: **sales rep verification** (3 TPV checks), then **custom
 
 ## 2. Customer stage (driven by `CustomerEngine`)
 
-The engine (`claire/script/engine.py`, tested in `tests/acceptance/test_engine.py`) returns a `Step` for every turn. The runtime:
+The engine (`claire/script/engine.py`, tested in `tests/acceptance/test_engine.py` and `test_engine_real.py`) returns a `Step` for every turn. The runtime:
 
-1. If `step.edit` is set: speak `step.say` ("One moment while I update that."), call **edit-tag** (blocking), then `engine.on_edit_result(ok)` for the real next step.
+1. If `step.edits` is not empty: speak `step.say` ("One moment while I update that."), call **edit-tag** once per request, in order (blocking; an address change can be several metas of one field). Stop at the first one not acknowledged. Then `engine.on_edit_result(all_ok)` for the real next step.
 2. Speak `step.say` with a Flows `tts_say` pre-action (barge-in muted while it plays).
 3. Build the Flows node for `step.expect` with only the tools below, `ContextStrategy.RESET`, `respond_immediately=False`.
 4. Tune turn detection: `eot_threshold` 0.85 for VALUE / SPELLING (people pause in IDs and addresses), 0.7 for YES_NO.
@@ -39,7 +39,7 @@ The engine (`claire/script/engine.py`, tested in `tests/acceptance/test_engine.p
 | Tool | Exposed when | Arguments | Becomes |
 | --- | --- | --- | --- |
 | `submit_answer` | always | `intent` (yes / no / unclear), `value` (optional correction, e.g. "no, it's x@y.com"), `quote` | `Turn(intent, value)` |
-| `submit_identity` | expect VALUE or SPELLING | any of `name, street, unit, city, county, state, zip, phone, email, dob, spelled, value`, plus `quote` | `Turn(intent=VALUE, fields=...)` |
+| `submit_identity` | expect VALUE or SPELLING | any of `name, street, unit, city, county, state, zip, phone, email, dob, account_number, spelled, value`, plus `quote` | `Turn(intent=VALUE, fields=...)` |
 | `clarify` | always | `question` | no engine call; returns the rendered current question and plan tags so the LLM answers in ONE sentence, then the current prompt is repeated |
 | `repeat_question` | always | none | `engine.repeat()` |
 | `end_call_request` | always | `reason` (asked_for_human, refuses_to_continue, wrong_person, other) | `engine.abort()`; outcome incomplete; flag |
@@ -50,15 +50,20 @@ Rep stage tools: `submit_client_id`, `submit_agent_id`, `submit_lead_reference`,
 
 - **Name:** first and last name of the record; middle names, titles and order ignored. Sounds-alike passes (Jaro-Winkler >= `TPV360_NAME_CONFIRMATION_THRESHOLD` 0.85, or same Metaphone/NYSIIS code). Otherwise Claire asks to spell only the weak part ("Could you spell your last name?"). First name only -> "Could you please tell me your full name, first and last?"
 - **Address:** any order, any pieces, across several turns. Required: street (house number + street name), state, ZIP (`ADDRESS_REQUIRED_PARTS`). Missing parts are asked for by name ("And what is the street address and state?"). Suffixes and directions are normalised (St = Street, N = North). Optional parts (unit, city, county) are flagged if different but never block. A required part that differs is re-asked once.
+- **Name, stricter case:** a heard name that only extends the record ("Priyanka" for "Priya", "Jonathan" for "Jon") is not a match; Claire asks to spell it.
+- **Account number:** letters and digits only (dashes, spaces, case ignored; spoken digits understood). A mismatch is re-asked once.
 - **Phone:** last 10 digits; spoken words and "double/triple" understood. **Email:** spoken "at/dot" normalised; a mismatch asks for spelling. **Date of birth:** any common format.
 
 A failed identity check (or a "no") follows the four is_editable x continue_on_negative cases (`docs/TPV360_CONTRACT.md`). A correction always goes: capture -> read back (spelled for email and names) -> permission -> **edit-tag** -> local tags updated only after the ack.
 
 ### Other rules
 
+- **Agent-only hints:** open-ended questions end with a hint such as `([ACCOUNT HOLDER FULL NAME])` telling a human agent which value to expect. The loader uses it to find the record value and strips it: it is never spoken and never saved.
+- **Speech formatting** (`for_speech`): long digit runs, hyphenated numbers and codes are read character by character ("1 8 0 0 ...", "W 0 0 0 ..."); read-backs spell emails and names (NATO letters), say phone and account digits, and say addresses with the state in full and the ZIP digit by digit. Empty (null) tags render as nothing.
+- **Address corrections:** the read-back is the record with every part the caller said replaced. Only the metas that change are sent to edit-tag (e.g. `service_address_1` and `service_zipcode`), each in the record's own format (state as "IL" or "Illinois", like the record).
 - Questions whose conditions are not met are skipped. Statements are spoken in front of the next question and never saved.
 - Unclear answers: re-asked with "Sorry, I need a yes or no answer." up to `TPV360_IDENTITY_MAX_UNCLEAR` (3), then treated as negative (flag `unclear_exhausted`).
-- Every answer is staged locally as a `SaveAnswer` (rendered question + `positive_ans` / `negative_ans` literal). Nothing is sent to TPV360 during the script except edit-tag (`COMMIT_MODE=finalize`, as today).
+- Every answer is staged locally as a `SaveAnswer` (rendered spoken question, hint removed, + `positive_ans` / `negative_ans` literal). Nothing is sent to TPV360 during the script except edit-tag (`COMMIT_MODE=finalize`, as today).
 
 ## 3. Finalize and end (`claire/script/finalize.py`)
 

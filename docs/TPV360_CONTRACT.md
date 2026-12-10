@@ -19,7 +19,7 @@ No secrets in this file. Keys live only in `.env` (local) and the server's secre
 | 2 | validate-client | `/validate-client` | Rep confirmed Client ID | `{clientId:<int>, language:"en"}` | `{status:"success", isValid:bool}`; 404 + isValid false is a clean "not found" | `validate:client:<value>` |
 | 3 | validate-agent | `/validate-agent` | Rep confirmed Agent ID | `{clientId:<int>, agentId:"<str>", language:"en"}` | same | `validate:agent:<value>` |
 | 4 | validate-lead | `/validate-lead` | Rep confirmed Lead Reference | `{clientId, agentId, leadReferenceId:"<str>", callId:<CallSid>, language:"en"}` | same, plus the full script (section 4 of the handover) | `validate:lead:<value>` |
-| 5 | edit-tag | `/edit-tag` | Customer authorised a correction | `{leadId, fieldId, metaKey, value}` | 2xx + `status:"success"` | `edit:<leadId:questionId>:<n>` |
+| 5 | edit-tag | `/edit-tag` | Customer authorised a correction | `{leadId, fieldId, metaKey, value}` | 2xx + `status:"success"` | `edit:<leadId>:<fieldId>:<metaKey>:<sha256(value)[:12]>` (one per meta; never PI in the key) |
 | 6 | save-answers | `/save-answers` | Finalize, one per staged answer, in order | `{parentLeadId, leadId, questionId, question:<rendered>, answer:<positive_ans or negative_ans>}` | 200/201 + `status:"success"` or `success:true`, not contradictory | `answer:<leadId:questionId>` |
 | 7 | verification | `/verification` | After every save is acknowledged | `{referenceId:<lead ref>, language:"en", callType:"agent-ai-inbound", callId:<CallSid>, dispositionId:<int>, callDropped:"no"|"yes"}` | 2xx + `status:"success"` | `final` |
 | 1b | call-events (disconnected) | same as 1 | Call ends (once) | `{eventType:"disconnected", ..., dispositionId:<int, only if set>}` | 2xx + `success: true` | `event:disconnected` |
@@ -28,7 +28,7 @@ No secrets in this file. Keys live only in `.env` (local) and the server's secre
 
 ## validate-lead script (handover section 4)
 
-Per question: `leadId`, `questionId` (key `leadId:questionId`), `question` (template with `[TAGS]`), `positive_ans` / `negative_ans` (literals to save), `is_editable`, `continue_on_negative_answer`, `question_type` (yes_no / open_ended / statement), `condition_operator` + `question_conditions` (eligibility on earlier answers), `editable_field_details` (field ids for edit-tag).
+Per question: `leadId`, `questionId` (key `leadId:questionId`), `question` (template with `[TAGS]`), `positive_ans` / `negative_ans` (literals to save), `is_editable`, `continue_on_negative_answer`, `question_type` (yes_no / open_ended / statement), `condition_operator` + `question_conditions` (eligibility on earlier answers), `editable_field_details` (`[{field_id, field_label, field_meta_details:[{meta_key, meta_value}]}]`; edit-tag sends one request per changed `meta_key`, with `"value"` mapped to the label slug, e.g. `email`, `account_number`). Open-ended questions end with an agent-only hint `([TAG])` naming the expected value: never spoken, never saved. `tags[leadId].enrollment_tags["[TAG]"]` = `{field_id, label, value, meta_key?, field_details?:[{meta_key, meta_value}]}`; composite tags (name, address) carry `field_details`. Tag values may be null (rendered as empty).
 
 Root: `parentLeadId`, `dispositions` (`verified` / `decline` / `hangup` lists), `tags[leadId]` (plain tags + `enrollment_tags` with `field_id`, `label`, `meta_key`, `value`), `closingScripts.verificationMessage` / `declineMessage`.
 
