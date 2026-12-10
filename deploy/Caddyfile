@@ -1,0 +1,10 @@
+{$PUBLIC_HOST} {
+	# WebSockets (Twilio media) pass through reverse_proxy automatically.
+	reverse_proxy claire:8000 {
+		flush_interval -1
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+}

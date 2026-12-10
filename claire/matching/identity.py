@@ -1,0 +1,61 @@
+"""Local checks for phone, email and date of birth (no TPV API call)."""
+
+from __future__ import annotations
+
+import re
+
+from dateutil import parser as dateparser
+
+from claire.speech import _DIGIT_WORDS
+
+_EMAIL_WORDS = [
+    (r"\s+at\s+", "@"),
+    (r"\s+dot\s+", "."),
+    (r"\s+underscore\s+", "_"),
+    (r"\s+dash\s+", "-"),
+    (r"\s+hyphen\s+", "-"),
+    (r"\s+plus\s+", "+"),
+]
+
+
+def phone_digits(value: str) -> str:
+    words = re.split(r"[\s,.\-()]+", value.lower())
+    out = []
+    repeat = 1
+    for w in words:
+        if w in ("double", "triple"):
+            repeat = 2 if w == "double" else 3
+            continue
+        if w in _DIGIT_WORDS:
+            out.append(_DIGIT_WORDS[w] * repeat)
+        else:
+            out.append(re.sub(r"\D", "", w) * (repeat if len(w) == 1 else 1))
+        repeat = 1
+    return "".join(out)
+
+
+def match_phone(record: str, heard: str) -> bool:
+    """Equal on the last 10 digits (ignores +1 / country code, spaces, words like 'double')."""
+    a, b = phone_digits(record)[-10:], phone_digits(heard)[-10:]
+    return len(a) >= 7 and a == b
+
+
+def normalize_email(value: str) -> str:
+    v = " " + value.strip().lower() + " "
+    for pattern, repl in _EMAIL_WORDS:
+        v = re.sub(pattern, repl, v)
+    return re.sub(r"\s+", "", v)
+
+
+def match_email(record: str, heard: str) -> bool:
+    return normalize_email(record) == normalize_email(heard)
+
+
+def match_dob(record: str, heard: str) -> bool:
+    """Same calendar date in any common spoken/written format. Unparseable -> False."""
+    try:
+        a = dateparser.parse(record, fuzzy=True).date()
+        b = dateparser.parse(heard, fuzzy=True).date()
+    except (ValueError, OverflowError, TypeError):
+        return False
+    return a == b

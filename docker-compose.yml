@@ -1,0 +1,67 @@
+# Local:       docker compose --profile dev up --build     (app + redis + ngrok tunnel)
+# Production:  docker compose --profile prod up -d         (app + redis + caddy HTTPS)
+# Plain:       docker compose up                           (app + redis only)
+
+services:
+  claire:
+    build: .
+    image: ${CLAIRE_IMAGE:-claire:latest}
+    env_file: .env
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      DATA_DIR: /data
+    ports:
+      - "8000:8000"
+    volumes:
+      - claire-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30m # let live calls finish on deploy
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "5" }
+
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  ngrok: # dev only: public HTTPS URL for Twilio -> your Mac
+    profiles: ["dev"]
+    image: ngrok/ngrok:3-alpine
+    command: ["http", "--url=${NGROK_DOMAIN}", "claire:8000"]
+    environment:
+      NGROK_AUTHTOKEN: ${NGROK_AUTHTOKEN}
+    ports:
+      - "4040:4040" # ngrok inspector: http://localhost:4040
+    depends_on:
+      - claire
+
+  caddy: # prod only: automatic HTTPS in front of the app
+    profiles: ["prod"]
+    image: caddy:2.8-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+    depends_on:
+      - claire
+    restart: unless-stopped
+
+volumes:
+  claire-data:
+  redis-data:
+  caddy-data:

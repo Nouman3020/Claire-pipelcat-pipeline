@@ -1,0 +1,35 @@
+[project]
+name = "claire"
+version = "0.1.0"
+description = "Claire: AI TPV phone agent (Twilio + Pipecat + TPV360)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    # Pinned to the release the patterns in reference/ were checked against.
+    "pipecat-ai[cartesia,deepgram,google,openai,silero,websocket]>=1.18,<1.19",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",
+    "redis>=5.0",
+    "twilio>=9.0",
+    "jellyfish>=1.0",
+    "python-dateutil>=2.9",
+    "aiofiles>=23",
+    "loguru>=0.7",
+]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "respx>=0.21", "ruff>=0.12,<1", "fakeredis>=2.23"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ASYNC", "DTZ", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+asyncio_mode = "auto"

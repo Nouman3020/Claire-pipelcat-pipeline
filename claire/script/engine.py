@@ -1,0 +1,479 @@
+"""Customer-stage engine (reference implementation)."""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel
+
+from claire.domain.models import (
+    EditTagRequest,
+    Expect,
+    IdentityKind,
+    Intent,
+    LeadScript,
+    Outcome,
+    Question,
+    QuestionType,
+    SaveAnswer,
+    Step,
+    Turn,
+)
+from claire.matching.address import AddressSlots, AddressStatus, check_address, parse_record
+from claire.matching.identity import (
+    match_dob,
+    match_email,
+    match_phone,
+    normalize_email,
+    phone_digits,
+)
+from claire.matching.name import NameVerdict, match_name, match_spelled
+from claire.script import loader
+from claire.script import phrases as P
+from claire.speech import say_digits, spell_out
+
+
+class EngineSettings(BaseModel):
+    name_threshold: float = 0.85  # TPV360_NAME_CONFIRMATION_THRESHOLD
+    max_unclear: int = 3  # TPV360_IDENTITY_MAX_UNCLEAR
+    correction_max_attempts: int = 3  # TPV360_IDENTITY_MAX_ATTEMPTS
+    mismatch_reasks: int = 1  # re-asks after an identity mismatch before the negative path
+    max_turns_per_question: int = 10
+    address_required: tuple[str, ...] = ("street", "state", "zip")
+    introduction: str = ""  # TPV360_CUSTOMER_INTRODUCTION
+
+
+class Phase(StrEnum):
+    ASK = "ask"
+    SPELL = "spell"
+    ADDRESS = "address"
+    OFFER = "offer"
+    CAPTURE = "capture"
+    READBACK = "readback"
+    PERMISSION = "permission"
+    WAIT_EDIT = "wait_edit"
+
+
+def _kind_of_tag(script: LeadScript, q: Question, tag: str) -> IdentityKind | None:
+    meta = script.enrollment.get(q.lead_id, {}).get(tag)
+    return loader._identity_of(f"{tag} {meta.label if meta else ''}")
+
+
+class CustomerEngine:
+    def __init__(self, script: LeadScript, settings: EngineSettings | None = None):
+        self.script = script
+        self.s = settings or EngineSettings()
+        self.staged: list[SaveAnswer] = []
+        self.outcomes: dict[str, str] = {}
+        self.flags: list[str] = []
+        self.outcome: Outcome | None = None
+        self._i = -1
+        self._started = False
+        self._reset_question()
+        self._new_flags: list[str] = []
+
+    # ------------------------------------------------------------ public API
+    @property
+    def finished(self) -> bool:
+        return self.outcome is not None
+
+    @property
+    def current_question(self) -> Question | None:
+        if self.finished or not (0 <= self._i < len(self.script.questions)):
+            return None
+        return self.script.questions[self._i]
+
+    @property
+    def expect(self) -> Expect:
+        if self.finished or self._phase == Phase.WAIT_EDIT:
+            return Expect.NONE
+        if self._phase == Phase.SPELL:
+            return Expect.SPELLING
+        if self._phase in (Phase.ADDRESS, Phase.CAPTURE):
+            return Expect.VALUE
+        if self._phase == Phase.ASK and self.current_question.qtype == QuestionType.OPEN_ENDED:
+            return Expect.VALUE
+        return Expect.YES_NO
+
+    def start(self) -> Step:
+        if self._started:
+            raise RuntimeError("start() called twice")
+        self._started = True
+        return self._advance([self.s.introduction])
+
+    def repeat(self) -> Step:
+        """Caller asked to hear it again: same prompt, no counters change."""
+        if self.finished:
+            raise RuntimeError("finished")
+        return self._step(self._last_say)
+
+    def abort(self) -> Outcome:
+        if not self.finished:
+            self.outcome = Outcome.INCOMPLETE
+        return self.outcome
+
+    def handle(self, turn: Turn) -> Step:
+        if self.finished:
+            raise RuntimeError("finished")
+        if self._phase == Phase.WAIT_EDIT:
+            raise RuntimeError("waiting for on_edit_result()")
+        self._new_flags = []
+        q = self.current_question
+        self._turns += 1
+        if self._turns > self.s.max_turns_per_question:
+            self._flag(f"turn_limit:{q.key}")
+            return self._negative_final(q)
+        return {
+            Phase.ASK: self._on_ask,
+            Phase.SPELL: self._on_spell,
+            Phase.ADDRESS: self._on_address,
+            Phase.OFFER: self._on_offer,
+            Phase.CAPTURE: self._on_capture,
+            Phase.READBACK: self._on_readback,
+            Phase.PERMISSION: self._on_permission,
+        }[self._phase](q, turn)
+
+    def on_edit_result(self, ok: bool) -> Step:
+        if self._phase != Phase.WAIT_EDIT:
+            raise RuntimeError("no edit pending")
+        self._new_flags = []
+        q = self.current_question
+        if not ok:
+            self._flag(f"edit_failed:{q.key}")
+            self.outcome = Outcome.INCOMPLETE
+            return self._done(P.EDIT_FAILED)
+        loader.apply_edit(self.script, q.lead_id, self._edit_tag, self._candidate)
+        self._flag(f"edited:{q.key}")
+        return self._positive(q, prefix=P.UPDATED)
+
+    # ------------------------------------------------------------ phases
+    def _on_ask(self, q: Question, t: Turn) -> Step:
+        if q.qtype == QuestionType.YES_NO:
+            if t.intent == Intent.YES:
+                return self._positive(q)
+            if t.intent == Intent.NO:
+                return self._negative(q, candidate=self._candidate_from(q, t))
+            if t.intent == Intent.VALUE and q.is_editable:
+                cand = self._candidate_from(q, t)
+                if cand and self._same_as_record(q, cand):
+                    return self._positive(q)
+                if cand:
+                    return self._negative(q, candidate=cand)
+            return self._unclear(q)
+
+        # OPEN_ENDED
+        if q.identity is None:
+            if t.intent in (Intent.VALUE, Intent.YES):
+                return self._positive(q)
+            if t.intent == Intent.NO:
+                return self._negative(q)
+            return self._unclear(q)
+        if t.intent == Intent.NO:
+            return self._negative(q)
+        if t.intent != Intent.VALUE:
+            return self._unclear(q)
+        return self._check_identity(q, t)
+
+    def _check_identity(self, q: Question, t: Turn) -> Step:
+        kind = q.identity
+        record = self._record_value(q)
+        if kind == IdentityKind.ADDRESS:
+            self._phase = Phase.ADDRESS
+            return self._on_address(q, t)
+        heard = (t.fields.get(kind.value) or t.value or "").strip()
+        if not heard:
+            return self._unclear(q)
+        if kind == IdentityKind.NAME:
+            res = match_name(record, heard, self.s.name_threshold)
+            if res.verdict == NameVerdict.MATCH:
+                return self._positive(q)
+            if res.verdict == NameVerdict.INCOMPLETE:
+                return self._mismatch_reask(q, P.ASK_FULL_NAME, heard)
+            self._spell_target = " ".join(res.weak)
+            words = record.split()
+            if len(res.weak) > 1 or len(words) == 1:
+                part = "full name"
+            elif res.weak[0] == words[0]:
+                part = "first name"
+            else:
+                part = "last name"
+            self._phase = Phase.SPELL
+            return self._ask(P.ASK_SPELL.format(part=part))
+        if kind == IdentityKind.EMAIL:
+            if match_email(record, heard):
+                return self._positive(q)
+            self._spell_target = record
+            self._phase = Phase.SPELL
+            return self._ask(P.ASK_SPELL.format(part="email address"))
+        ok = match_phone(record, heard) if kind == IdentityKind.PHONE else match_dob(record, heard)
+        if ok:
+            return self._positive(q)
+        label = "phone number" if kind == IdentityKind.PHONE else "date of birth"
+        return self._mismatch_reask(q, P.REPEAT_VALUE.format(label=label), heard)
+
+    def _on_spell(self, q: Question, t: Turn) -> Step:
+        spelled = (t.fields.get("spelled") or t.value or "").strip()
+        if t.intent != Intent.VALUE or not spelled:
+            return self._unclear(q)
+        if q.identity == IdentityKind.EMAIL:
+            if normalize_email(spelled) == normalize_email(self._spell_target):
+                return self._positive(q)
+            return self._negative(q, candidate=normalize_email(spelled), flag="email_mismatch")
+        if match_spelled(self._spell_target, spelled):
+            return self._positive(q)
+        return self._negative(q, flag="name_mismatch")
+
+    def _on_address(self, q: Question, t: Turn) -> Step:
+        if t.intent == Intent.NO:
+            return self._negative(q)
+        if t.intent != Intent.VALUE or not t.fields:
+            return self._unclear(q)
+        self._slots.merge(t.fields)
+        record = parse_record(self._record_value(q))
+        check = check_address(record, self._slots.heard, self.s.address_required)
+        for part in check.optional_mismatched:
+            self._flag(f"address_optional_mismatch:{part}")
+        if check.status == AddressStatus.MATCH:
+            return self._positive(q)
+        if check.status == AddressStatus.NEED_MORE:
+            words = [P.PART_WORDS[p] for p in check.missing]
+            return self._ask(P.ADDRESS_ASK_MISSING.format(parts=P.list_words(words)))
+        self._mismatches += 1
+        if self._mismatches > self.s.mismatch_reasks:
+            return self._negative(q, flag="address_mismatch")
+        self._slots.clear(check.mismatched)
+        words = [P.PART_WORDS[p] for p in check.mismatched]
+        return self._ask(P.ADDRESS_REPEAT.format(parts=P.list_words(words)))
+
+    def _on_offer(self, q: Question, t: Turn) -> Step:
+        if t.intent == Intent.YES:
+            self._phase = Phase.CAPTURE
+            return self._ask(P.ASK_CORRECT.format(label=self._label(q)))
+        if t.intent == Intent.VALUE and self._candidate_from(q, t):
+            return self._readback(q, self._candidate_from(q, t))
+        if t.intent == Intent.NO:
+            return self._refused(q)
+        return self._unclear(q)
+
+    def _on_capture(self, q: Question, t: Turn) -> Step:
+        if t.intent == Intent.VALUE and self._candidate_from(q, t):
+            return self._readback(q, self._candidate_from(q, t))
+        if t.intent == Intent.NO:
+            return self._refused(q)
+        return self._unclear(q)
+
+    def _on_readback(self, q: Question, t: Turn) -> Step:
+        if t.intent == Intent.YES:
+            self._phase = Phase.PERMISSION
+            return self._ask(
+                P.PERMISSION.format(label=self._label(q), value=self._spoken(q, self._candidate))
+            )
+        if t.intent in (Intent.NO, Intent.VALUE):
+            self._attempts += 1
+            if self._attempts >= self.s.correction_max_attempts:
+                self._flag(f"correction_attempts_exhausted:{q.key}")
+                return self._refused(q)
+            cand = self._candidate_from(q, t) if t.intent == Intent.VALUE else None
+            if cand:
+                return self._readback(q, cand, count=False)
+            self._phase = Phase.CAPTURE
+            return self._ask(P.ASK_CORRECT.format(label=self._label(q)))
+        return self._unclear(q)
+
+    def _on_permission(self, q: Question, t: Turn) -> Step:
+        if t.intent == Intent.YES:
+            meta = self.script.enrollment[q.lead_id][self._edit_tag]
+            self._phase = Phase.WAIT_EDIT
+            req = EditTagRequest(
+                lead_id=q.lead_id,
+                field_id=meta.field_id,
+                meta_key=loader.edit_meta_key(meta),
+                value=self._candidate,
+            )
+            return Step(
+                say=P.HOLD_EDIT,
+                expect=Expect.NONE,
+                question_key=q.key,
+                edit=req,
+                flags=list(self._new_flags),
+            )
+        if t.intent == Intent.NO:
+            return self._refused(q)
+        return self._unclear(q)
+
+    # ------------------------------------------------------------ outcomes
+    def _negative(self, q: Question, candidate: str | None = None, flag: str | None = None) -> Step:
+        """The four is_editable x continue_on_negative cases (handover 6.3)."""
+        if flag:
+            self._flag(f"{flag}:{q.key}")
+        if not q.is_editable:
+            return self._negative_final(q)
+        self._edit_tag = self._edit_tag_of(q)
+        if candidate:
+            return self._readback(q, candidate)
+        if q.continue_on_negative:
+            self._phase = Phase.OFFER
+            return self._ask(P.OFFER_UPDATE.format(label=self._label(q)))
+        self._phase = Phase.CAPTURE
+        return self._ask(P.ASK_CORRECT.format(label=self._label(q)))
+
+    def _refused(self, q: Question) -> Step:
+        return self._negative_final(q)
+
+    def _negative_final(self, q: Question) -> Step:
+        self._stage(q, positive=False)
+        if q.continue_on_negative:
+            return self._advance([P.ACK])
+        self.outcome = Outcome.DECLINED
+        return self._done(P.HOLD_DECLINE)
+
+    def _positive(self, q: Question, prefix: str = P.ACK) -> Step:
+        self._stage(q, positive=True)
+        return self._advance([prefix])
+
+    def _unclear(self, q: Question) -> Step:
+        self._unclear_n += 1
+        if self._unclear_n >= self.s.max_unclear:
+            self._flag(f"unclear_exhausted:{q.key}")
+            if self._phase in (Phase.OFFER, Phase.CAPTURE, Phase.READBACK, Phase.PERMISSION):
+                return self._refused(q)
+            return self._negative(q)
+        prefix = P.REASK_YES_NO if self.expect == Expect.YES_NO else P.REASK_VALUE
+        return self._step(P.join(prefix, self._last_say))
+
+    def _mismatch_reask(self, q: Question, say: str, heard: str) -> Step:
+        self._mismatches += 1
+        if self._mismatches > self.s.mismatch_reasks:
+            return self._negative(q, candidate=self._normalise(q, heard), flag="identity_mismatch")
+        return self._ask(say)
+
+    # ------------------------------------------------------------ helpers
+    def _reset_question(self) -> None:
+        self._phase = Phase.ASK
+        self._unclear_n = 0
+        self._turns = 0
+        self._attempts = 0
+        self._mismatches = 0
+        self._candidate: str | None = None
+        self._spell_target = ""
+        self._edit_tag: str | None = None
+        self._slots = AddressSlots()
+        self._asked_text = ""
+        self._last_say = ""
+
+    def _flag(self, f: str) -> None:
+        self.flags.append(f)
+        self._new_flags.append(f)
+
+    def _stage(self, q: Question, positive: bool) -> None:
+        self.outcomes[q.key] = "positive" if positive else "negative"
+        self.staged.append(
+            SaveAnswer(
+                parent_lead_id=self.script.parent_lead_id,
+                lead_id=q.lead_id,
+                question_id=q.question_id,
+                question=self._asked_text,
+                answer=q.positive_ans if positive else q.negative_ans,
+            )
+        )
+
+    def _advance(self, prefix: list[str]) -> Step:
+        parts = [p for p in prefix if p]
+        while True:
+            self._i += 1
+            self._reset_question()
+            if self._i >= len(self.script.questions):
+                self.outcome = Outcome.VERIFIED
+                return self._done(P.HOLD_FINAL)
+            q = self.script.questions[self._i]
+            if not loader.eligible(q, self.outcomes):
+                continue
+            text = loader.render(self.script, q.text, q.lead_id)
+            if q.qtype == QuestionType.STATEMENT:
+                parts.append(text)
+                continue
+            self._asked_text = text
+            self._last_say = text
+            return self._step(P.join(*parts, text))
+
+    def _ask(self, say: str) -> Step:
+        self._last_say = say
+        return self._step(say)
+
+    def _step(self, say: str) -> Step:
+        q = self.current_question
+        return Step(
+            say=say,
+            expect=self.expect,
+            question_key=q.key if q else None,
+            flags=list(self._new_flags),
+        )
+
+    def _done(self, say: str) -> Step:
+        return Step(
+            say=say,
+            expect=Expect.NONE,
+            done=True,
+            outcome=self.outcome,
+            flags=list(self._new_flags),
+        )
+
+    def _readback(self, q: Question, value: str, count: bool = True) -> Step:
+        self._candidate = value
+        self._phase = Phase.READBACK
+        return self._ask(P.READBACK.format(value=self._spoken(q, value)))
+
+    def _record_value(self, q: Question) -> str:
+        return self.script.enrollment[q.lead_id][q.identity_tag].value
+
+    def _edit_tag_of(self, q: Question) -> str:
+        if q.identity_tag and q.identity_tag in q.editable_tags:
+            return q.identity_tag
+        return q.editable_tags[0]
+
+    def _edit_kind(self, q: Question) -> IdentityKind | None:
+        if q.identity:
+            return q.identity
+        tag = self._edit_tag or (q.editable_tags[0] if q.editable_tags else None)
+        return _kind_of_tag(self.script, q, tag) if tag else None
+
+    def _label(self, q: Question) -> str:
+        tag = self._edit_tag or self._edit_tag_of(q)
+        return self.script.enrollment[q.lead_id][tag].label.lower()
+
+    def _normalise(self, q: Question, value: str) -> str:
+        kind = self._edit_kind(q)
+        if kind == IdentityKind.EMAIL:
+            return normalize_email(value)
+        if kind == IdentityKind.PHONE:
+            return phone_digits(value)
+        return value.strip()
+
+    def _candidate_from(self, q: Question, t: Turn) -> str | None:
+        if not q.is_editable:
+            return None
+        kind = self._edit_kind(q)
+        raw = (t.fields.get(kind.value) if kind else None) or t.value
+        if kind == IdentityKind.ADDRESS and not raw and t.fields:
+            raw = ", ".join(
+                v for k in ("street", "unit", "city", "state", "zip") if (v := t.fields.get(k))
+            )
+        return self._normalise(q, raw) if raw and raw.strip() else None
+
+    def _same_as_record(self, q: Question, value: str) -> bool:
+        tag = self._edit_tag_of(q)
+        record = self.script.enrollment[q.lead_id][tag].value
+        kind = self._edit_kind(q)
+        if kind == IdentityKind.EMAIL:
+            return match_email(record, value)
+        if kind == IdentityKind.PHONE:
+            return match_phone(record, value)
+        return record.strip().lower() == value.strip().lower()
+
+    def _spoken(self, q: Question, value: str) -> str:
+        kind = self._edit_kind(q)
+        if kind in (IdentityKind.EMAIL, IdentityKind.NAME):
+            return spell_out(value)
+        if kind == IdentityKind.PHONE:
+            return say_digits(value)
+        return value
