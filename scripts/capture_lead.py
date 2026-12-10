@@ -24,7 +24,7 @@ from claire.config import ConfigurationError, Settings  # noqa: E402
 from claire.tpv.ack import TPVUncertain  # noqa: E402
 from claire.tpv.client import TPV360Client  # noqa: E402
 from claire.tpv.receipts import ReceiptConflict, ReceiptInFlight, ReceiptStore  # noqa: E402
-from claire.tpv.redact import redact_captured  # noqa: E402
+from claire.tpv.redact import leftover_paths, redact_captured, residual_line  # noqa: E402
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -104,7 +104,12 @@ async def capture(
         lines.append("validate-lead: not valid")
         return 1, lines, None
     lines.append("validate-lead: valid")
-    return 0, lines, redact_captured(lead)
+    redacted = redact_captured(lead)
+    paths = leftover_paths(lead, redacted)
+    if paths:
+        lines.append(residual_line(paths))
+        return 1, lines, None
+    return 0, lines, redacted
 
 
 async def _run(settings: Settings, args: argparse.Namespace) -> tuple[int, list[str]]:

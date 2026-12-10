@@ -9,6 +9,7 @@ answers, other tags, and address_type are left untouched.
 from __future__ import annotations
 
 import copy
+import json
 import re
 from datetime import date
 from typing import Any
@@ -86,6 +87,82 @@ def redact_captured(payload: dict[str, Any]) -> dict[str, Any]:
             continue
         container[key] = planner.fake(original, hint)
     return cloned
+
+
+def leftover_paths(original: dict[str, Any], redacted: dict[str, Any]) -> list[str]:
+    """Paths in `redacted` that still contain a replaced value of 3+ characters."""
+    needles = _replaced_needles(original, redacted)
+    if not needles:
+        return []
+    found: list[str] = []
+    _scan(redacted, "$", needles, found)
+    return found
+
+
+def residual_line(paths: list[str]) -> str:
+    """Status line naming paths only. Never includes a replaced value."""
+    return "redaction residual at " + ", ".join(paths)
+
+
+def _replaced_needles(original: dict[str, Any], redacted: dict[str, Any]) -> list[str]:
+    needles: list[str] = []
+    seen: set[str] = set()
+    pairs = zip(_targets(original), _targets(redacted), strict=True)
+    for (src, key, _), (dst, dst_key, _) in pairs:
+        before = src[key]
+        after = dst[dst_key]
+        if not isinstance(before, str) or not isinstance(after, str) or before == after:
+            continue
+        for candidate in (before, before.strip()):
+            if len(candidate) < 3:
+                continue
+            folded = candidate.casefold()
+            if folded in seen:
+                continue
+            seen.add(folded)
+            needles.append(candidate)
+    return needles
+
+
+def _scan(node: Any, path: str, needles: list[str], found: list[str]) -> None:
+    if isinstance(node, dict):
+        for key, child in node.items():
+            key_text = key if isinstance(key, str) else str(key)
+            child_path = _join(path, key_text, needles)
+            if _hit(key_text, needles):
+                _add(found, child_path)
+            _scan(child, child_path, needles, found)
+        return
+    if isinstance(node, list):
+        for index, child in enumerate(node):
+            _scan(child, f"{path}[{index}]", needles, found)
+        return
+    if isinstance(node, str):
+        text = node
+    elif node is None or isinstance(node, bool):
+        return
+    else:
+        text = json.dumps(node)
+    if _hit(text, needles):
+        _add(found, path)
+
+
+def _join(parent: str, key: str, needles: list[str]) -> str:
+    shown = "<redacted>" if _hit(key, needles) else key
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", shown):
+        return f"{parent}.{shown}"
+    escaped = shown.replace("\\", "\\\\").replace('"', '\\"')
+    return f'{parent}["{escaped}"]'
+
+
+def _hit(text: str, needles: list[str]) -> bool:
+    folded = text.casefold()
+    return any(needle.casefold() in folded for needle in needles)
+
+
+def _add(found: list[str], path: str) -> None:
+    if path not in found:
+        found.append(path)
 
 
 def _targets(payload: dict[str, Any]) -> list[tuple[dict[str, Any], str, str]]:

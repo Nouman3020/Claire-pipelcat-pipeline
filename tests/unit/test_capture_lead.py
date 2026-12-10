@@ -105,6 +105,8 @@ async def test_capture_status_lines_and_redacted_body(monkeypatch: pytest.Monkey
     redis = FakeAsyncRedis(decode_responses=True)
     receipts = ReceiptStore(redis, ttl_seconds=60, wait_timeout=2, inflight_ttl=5)
     lead = _lead()
+    lead["closingScripts"] = {"verificationMessage": "Thank you. Goodbye."}
+    del lead["customerName"]
     async with httpx.AsyncClient() as http:
         with respx.mock() as mock:
             client_route = mock.post("https://tpv.example/api/ai-agent/validate-client").mock(
@@ -136,8 +138,8 @@ async def test_capture_status_lines_and_redacted_body(monkeypatch: pytest.Monkey
     assert _EMAIL not in joined
     assert "REF9" not in joined
     assert body is not None
-    assert body["customerName"] == _TOKEN
-    assert _TOKEN in body["closingScripts"]["verificationMessage"]
+    assert "customerName" not in body
+    assert body["closingScripts"]["verificationMessage"] == "Thank you. Goodbye."
     assert body["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["value"] != _TOKEN
     assert _EMAIL not in json.dumps(body["tags"])
     assert client_route.call_count == 1
@@ -147,6 +149,41 @@ async def test_capture_status_lines_and_redacted_body(monkeypatch: pytest.Monkey
     assert sent["callId"] == "CA_CAPTURE_1"
     assert sent["clientId"] == 161
     assert sent["leadReferenceId"] == "REF9"
+    await redis.aclose()
+
+
+@pytest.mark.asyncio
+async def test_capture_refuses_name_left_in_closing_script(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _settings(monkeypatch)
+    redis = FakeAsyncRedis(decode_responses=True)
+    receipts = ReceiptStore(redis, ttl_seconds=60, wait_timeout=2, inflight_ttl=5)
+    async with httpx.AsyncClient() as http:
+        with respx.mock() as mock:
+            mock.post("https://tpv.example/api/ai-agent/validate-client").mock(
+                return_value=httpx.Response(200, json={"status": "success", "isValid": True})
+            )
+            mock.post("https://tpv.example/api/ai-agent/validate-agent").mock(
+                return_value=httpx.Response(200, json={"status": "success", "isValid": True})
+            )
+            mock.post("https://tpv.example/api/ai-agent/validate-lead").mock(
+                return_value=httpx.Response(200, json=_lead())
+            )
+            code, lines, body = await capture_lead.capture(
+                settings=settings,
+                http=http,
+                receipts=receipts,
+                client_id=161,
+                agent_id="AG9",
+                lead_reference="REF9",
+                call_sid="CA_CAPTURE_LEAK",
+            )
+    assert code == 1
+    assert body is None
+    joined = "\n".join(lines)
+    assert "$.closingScripts.verificationMessage" in joined
+    assert _TOKEN.casefold() not in joined.casefold()
+    assert _EMAIL.casefold() not in joined.casefold()
+    assert _PHONE not in joined
     await redis.aclose()
 
 
