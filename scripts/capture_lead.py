@@ -7,10 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import copy
-import hashlib
 import json
-import random
 import sys
 import time
 from pathlib import Path
@@ -27,8 +24,7 @@ from claire.config import ConfigurationError, Settings  # noqa: E402
 from claire.tpv.ack import TPVUncertain  # noqa: E402
 from claire.tpv.client import TPV360Client  # noqa: E402
 from claire.tpv.receipts import ReceiptConflict, ReceiptInFlight, ReceiptStore  # noqa: E402
-
-_META_KEYS = frozenset({"label", "meta_key", "metakey", "tag", "field_id", "fieldid"})
+from claire.tpv.redact import redact_captured  # noqa: E402
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -50,110 +46,6 @@ def _missing(settings: Settings) -> list[str]:
     if not settings.redis_url.strip():
         missing.append("REDIS_URL")
     return missing
-
-
-def same_shape(value: str) -> str:
-    """Fake of the same length, with letters, digits, and punctuation kept in place."""
-    seed = int(hashlib.sha256(value.encode("utf-8")).hexdigest()[:8], 16)
-    rng = random.Random(seed)
-    chars: list[str] = []
-    for char in value:
-        if char.isdigit():
-            chars.append(str(rng.randrange(10)))
-        elif char.isupper():
-            chars.append(chr(ord("A") + rng.randrange(26)))
-        elif char.islower():
-            chars.append(chr(ord("a") + rng.randrange(26)))
-        else:
-            chars.append(char)
-    fake = "".join(chars)
-    if fake == value:
-        fake = _nudge(value, rng)
-    return fake
-
-
-def _nudge(value: str, rng: random.Random) -> str:
-    chars = list(value)
-    for index, char in enumerate(chars):
-        if char.isdigit():
-            chars[index] = str((int(char) + 1 + rng.randrange(9)) % 10)
-            return "".join(chars)
-        if char.isupper():
-            chars[index] = chr(ord("A") + (ord(char) - ord("A") + 1 + rng.randrange(25)) % 26)
-            return "".join(chars)
-        if char.islower():
-            chars[index] = chr(ord("a") + (ord(char) - ord("a") + 1 + rng.randrange(25)) % 26)
-            return "".join(chars)
-    return value
-
-
-def _add(replacements: dict[str, str], value: str) -> None:
-    for item in (value, value.strip()):
-        if item and item not in replacements:
-            replacements[item] = same_shape(item)
-
-
-def _is_name_key(key: str) -> bool:
-    lowered = key.lower()
-    if "filename" in lowered or "namespace" in lowered:
-        return False
-    compact = lowered.replace("_", "").replace("-", "")
-    return compact == "name" or compact.endswith("name")
-
-
-def _collect_enrollment(node: Any, replacements: dict[str, str]) -> None:
-    if isinstance(node, dict):
-        for key, child in node.items():
-            if isinstance(child, str) and key.lower().replace("-", "_") not in _META_KEYS:
-                _add(replacements, child)
-            else:
-                _collect_enrollment(child, replacements)
-    elif isinstance(node, list):
-        for child in node:
-            _collect_enrollment(child, replacements)
-
-
-def _collect(node: Any, replacements: dict[str, str], parent_key: str = "") -> None:
-    if isinstance(node, dict):
-        if parent_key == "enrollment_tags":
-            _collect_enrollment(node, replacements)
-        label = node.get("label")
-        value = node.get("value")
-        if isinstance(label, str) and "name" in label.lower() and isinstance(value, str):
-            _add(replacements, value)
-        for key, value in node.items():
-            if isinstance(value, str) and _is_name_key(key):
-                _add(replacements, value)
-            else:
-                _collect(value, replacements, key)
-    elif isinstance(node, list):
-        for item in node:
-            _collect(item, replacements, parent_key)
-
-
-def _apply(node: Any, ordered: list[str], replacements: dict[str, str]) -> Any:
-    if isinstance(node, str):
-        updated = node
-        for original in ordered:
-            if len(original) < 3 and original != updated:
-                continue
-            updated = updated.replace(original, replacements[original])
-        return updated
-    if isinstance(node, dict):
-        return {key: _apply(value, ordered, replacements) for key, value in node.items()}
-    if isinstance(node, list):
-        return [_apply(item, ordered, replacements) for item in node]
-    return node
-
-
-def redact_captured(payload: dict[str, Any]) -> dict[str, Any]:
-    """Replace enrollment values and names with same-shape fakes, including copies."""
-    replacements: dict[str, str] = {}
-    _collect(payload, replacements)
-    if not replacements:
-        return copy.deepcopy(payload)
-    ordered = sorted(replacements, key=len, reverse=True)
-    return _apply(copy.deepcopy(payload), ordered, replacements)
 
 
 def next_capture_path(directory: Path) -> Path:

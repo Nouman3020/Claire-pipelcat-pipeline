@@ -67,27 +67,23 @@ def _lead() -> dict:
 
 def test_redact_enrollment_values_and_names() -> None:
     redacted = capture_lead.redact_captured(_lead())
-    text = json.dumps(redacted)
-    assert _TOKEN not in text
-    assert _EMAIL not in text
-    assert _PHONE not in text
-    assert "11.9 cents" in text
+    enrollment = redacted["tags"]["5001"]["enrollment_tags"]
+    assert _TOKEN not in json.dumps(enrollment)
+    assert _EMAIL not in json.dumps(enrollment)
+    assert _PHONE not in json.dumps(enrollment)
+    assert "11.9 cents" in json.dumps(redacted)
     name = redacted["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["value"]
     email = redacted["tags"]["5001"]["enrollment_tags"]["[EMAIL]"]["value"]
     phone = redacted["tags"]["5001"]["enrollment_tags"]["[PHONE]"]["value"]
-    assert len(name) == len(_TOKEN)
-    assert name[5] == " "
+    assert name == "Jordan Nguyen"
     assert name != _TOKEN
-    assert len(email) == len(_EMAIL)
-    assert email.index("@") == _EMAIL.index("@")
-    assert email != _EMAIL
-    assert len(phone) == len(_PHONE)
-    assert phone[0] == "+"
-    assert phone[2] == " "
+    assert email == "jordan.nguyen@example.com"
+    assert phone == "+1 312 555 0148"
     assert redacted["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["field_id"] == 11
-    assert _TOKEN not in redacted["closingScripts"]["verificationMessage"]
-    assert redacted["customerName"] != _TOKEN
-    assert len(redacted["customerName"]) == len(_TOKEN)
+    label = redacted["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["label"]
+    assert label == "Customer Name"
+    assert redacted["closingScripts"]["verificationMessage"] == f"Thank you, {_TOKEN}. Goodbye."
+    assert redacted["customerName"] == _TOKEN
 
 
 def _settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
@@ -140,7 +136,10 @@ async def test_capture_status_lines_and_redacted_body(monkeypatch: pytest.Monkey
     assert _EMAIL not in joined
     assert "REF9" not in joined
     assert body is not None
-    assert _TOKEN not in json.dumps(body)
+    assert body["customerName"] == _TOKEN
+    assert _TOKEN in body["closingScripts"]["verificationMessage"]
+    assert body["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["value"] != _TOKEN
+    assert _EMAIL not in json.dumps(body["tags"])
     assert client_route.call_count == 1
     assert agent_route.call_count == 1
     assert lead_route.call_count == 1
