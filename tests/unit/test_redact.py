@@ -4,7 +4,7 @@ import json
 import re
 from datetime import date
 
-from claire.tpv.redact import redact_captured
+from claire.tpv.redact import leftover_paths, redact_captured, residual_line
 
 _NAME = "Priya Sharma"
 _EMAIL = "priya.sharma@gmail.com"
@@ -198,3 +198,19 @@ def test_redact_does_not_touch_keys_labels_questions_or_other_tags() -> None:
     dumped = json.dumps(redacted)
     assert "vlhytyu" not in dumped
     assert "Wd" not in dumped
+
+
+def test_name_left_in_closing_script_names_the_path_only() -> None:
+    payload = _payload()
+    payload["closingScripts"] = {"verificationMessage": f"Thank you, {_NAME.upper()}. Goodbye."}
+    payload["questions"][0]["question"] = f"Confirm {_NAME} for service."
+    payload["tags"]["5001"]["[RATE]"] = _NAME
+    redacted = redact_captured(payload)
+    paths = leftover_paths(payload, redacted)
+    message = residual_line(paths)
+    assert "$.closingScripts.verificationMessage" in paths
+    assert "$.questions[0].question" in paths
+    assert '$.tags["5001"]["[RATE]"]' in paths
+    assert _NAME.casefold() not in message.casefold()
+    assert _EMAIL.casefold() not in message.casefold()
+    assert _STREET.casefold() not in message.casefold()
