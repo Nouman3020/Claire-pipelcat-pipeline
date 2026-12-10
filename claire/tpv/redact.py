@@ -1,9 +1,9 @@
-"""Replace captured enrollment values with one realistic fake persona.
+"""Replace captured personal values with one realistic fake persona.
 
-Only enrollment_tags `value` / `field_details[].meta_value` and
-`editable_field_details[].field_meta_details[].meta_value` are rewritten.
-The same real value always becomes the same fake. Keys, labels, questions,
-answers, other tags, and address_type are left untouched.
+Personal values are enrollment and editable fields whose label or meta_key
+is a name, address part, phone, email, date of birth, account number, or
+authorizer. Language, relationship, budget billing, and plan/utility fields
+stay as they are and are not part of the residual check.
 """
 
 from __future__ import annotations
@@ -90,7 +90,11 @@ def redact_captured(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def leftover_paths(original: dict[str, Any], redacted: dict[str, Any]) -> list[str]:
-    """Paths in `redacted` that still contain a replaced value of 3+ characters."""
+    """Paths where a replaced personal value remains as a whole word.
+
+    State, short-state, and country values are not scanned. They are kept on
+    purpose and may share a name with a city.
+    """
     needles = _replaced_needles(original, redacted)
     if not needles:
         return []
@@ -126,11 +130,14 @@ def _replaced_needles(original: dict[str, Any], redacted: dict[str, Any]) -> lis
 
 def _scan(node: Any, path: str, needles: list[str], found: list[str]) -> None:
     if isinstance(node, dict):
+        skipped = _public_value_keys(node)
         for key, child in node.items():
             key_text = key if isinstance(key, str) else str(key)
             child_path = _join(path, key_text, needles)
             if _hit(key_text, needles):
                 _add(found, child_path)
+            if key_text in skipped and isinstance(child, str):
+                continue
             _scan(child, child_path, needles, found)
         return
     if isinstance(node, list):
@@ -157,7 +164,28 @@ def _join(parent: str, key: str, needles: list[str]) -> str:
 
 def _hit(text: str, needles: list[str]) -> bool:
     folded = text.casefold()
-    return any(needle.casefold() in folded for needle in needles)
+    return any(_word_in(folded, needle.casefold()) for needle in needles)
+
+
+def _word_in(text: str, needle: str) -> bool:
+    return re.search(rf"(?<!\w){re.escape(needle)}(?!\w)", text) is not None
+
+
+def _public_value_keys(node: dict[str, Any]) -> set[str]:
+    """Value keys whose text is state, short state, or country and stays public."""
+    meta_key = node.get("meta_key")
+    label = node.get("label", node.get("field_label"))
+    keys: set[str] = set()
+    if _is_public_place("", meta_key):
+        keys.add("meta_value")
+    if _is_public_place(label, meta_key):
+        keys.update(("value", "meta_value"))
+    return keys
+
+
+def _is_public_place(label: object, meta_key: object) -> bool:
+    tokens = _hint_tokens(f"{label or ''} {meta_key or ''}")
+    return any(token in {"state", "shortstate", "country"} for token in tokens)
 
 
 def _add(found: list[str], path: str) -> None:
@@ -178,19 +206,19 @@ def _targets(payload: dict[str, Any]) -> list[tuple[dict[str, Any], str, str]]:
             for tag, obj in enrollment.items():
                 if not isinstance(obj, dict):
                     continue
-                hint = " ".join(
-                    str(part) for part in (tag, obj.get("label", ""), obj.get("meta_key", ""))
-                )
-                if isinstance(obj.get("value"), str):
+                label = obj.get("label", "")
+                meta_key = obj.get("meta_key", "")
+                hint = " ".join(str(part) for part in (tag, label, meta_key))
+                if isinstance(obj.get("value"), str) and _is_personal(label, meta_key):
                     found.append((obj, "value", hint))
                 for detail in obj.get("field_details") or []:
-                    if (
-                        isinstance(detail, dict)
-                        and isinstance(detail.get("meta_value"), str)
-                        and not _is_address_type(detail.get("meta_key"))
-                    ):
-                        detail_hint = f"{hint} {detail.get('meta_key', '')}"
-                        found.append((detail, "meta_value", detail_hint))
+                    meta_value = detail.get("meta_value") if isinstance(detail, dict) else None
+                    if not isinstance(meta_value, str):
+                        continue
+                    detail_key = detail.get("meta_key")
+                    if not _detail_is_personal(label, meta_key, detail_key):
+                        continue
+                    found.append((detail, "meta_value", f"{hint} {detail_key or ''}"))
     for question in payload.get("questions") or []:
         if not isinstance(question, dict):
             continue
@@ -199,13 +227,12 @@ def _targets(payload: dict[str, Any]) -> list[tuple[dict[str, Any], str, str]]:
                 continue
             label = str(editable.get("field_label") or "")
             for detail in editable.get("field_meta_details") or []:
-                if (
-                    isinstance(detail, dict)
-                    and isinstance(detail.get("meta_value"), str)
-                    and not _is_address_type(detail.get("meta_key"))
-                ):
-                    hint = f"{label} {detail.get('meta_key', '')}"
-                    found.append((detail, "meta_value", hint))
+                if not isinstance(detail, dict) or not isinstance(detail.get("meta_value"), str):
+                    continue
+                detail_key = detail.get("meta_key")
+                if not _is_personal(label, detail_key):
+                    continue
+                found.append((detail, "meta_value", f"{label} {detail_key or ''}"))
     return found
 
 
@@ -345,6 +372,83 @@ class _Planner:
 
 def _is_address_type(meta_key: object) -> bool:
     return str(meta_key or "").lower().replace("-", "_") == "address_type"
+
+
+def _is_personal(label: object, meta_key: object) -> bool:
+    """True when the label or meta_key identifies a personal value."""
+    if _is_address_type(meta_key):
+        return False
+    hint = _hint_tokens(f"{label or ''} {meta_key or ''}")
+    tokens = [token for token in hint if token != "value"]
+    blob = "".join(tokens)
+    if _is_account_number(tokens, blob) or _is_authorizer(tokens):
+        return True
+    if _is_contact(tokens) or _is_address(tokens, blob):
+        return True
+    if _is_non_personal(tokens):
+        return False
+    return _is_name(tokens)
+
+
+def _detail_is_personal(label: object, meta_key: object, detail_key: object) -> bool:
+    if _is_address_type(detail_key):
+        return False
+    key = str(detail_key or "").lower().replace("-", "_")
+    if key in {"", "value"}:
+        return _is_personal(label, meta_key)
+    return _is_personal("", detail_key)
+
+
+def _is_account_number(tokens: list[str], blob: str) -> bool:
+    if "accountnumber" in blob or "accountno" in blob or "acctnumber" in blob:
+        return True
+    return "number" in tokens and ("account" in tokens or "acct" in tokens)
+
+
+def _is_authorizer(tokens: list[str]) -> bool:
+    return "authorizer" in tokens
+
+
+def _is_contact(tokens: list[str]) -> bool:
+    if any(token in tokens for token in ("email", "phone", "telephone", "mobile", "cell")):
+        return True
+    if any(token in tokens for token in ("dob", "birthdate", "dateofbirth")):
+        return True
+    return "birth" in tokens and "date" in tokens
+
+
+def _is_address(tokens: list[str], blob: str) -> bool:
+    parts = {"street", "city", "county", "zip", "zipcode", "lat", "latitude", "lng", "longitude"}
+    if any(token in parts for token in tokens):
+        return True
+    if blob.endswith(("address1", "address2", "line1", "line2", "addressline1", "addressline2")):
+        return True
+    return "address" in tokens and "type" not in tokens
+
+
+def _is_non_personal(tokens: list[str]) -> bool:
+    blocked = {
+        "language",
+        "lang",
+        "relationship",
+        "relation",
+        "budget",
+        "plan",
+        "utility",
+        "rate",
+        "product",
+        "commodity",
+        "supplier",
+        "program",
+    }
+    return any(token in blocked for token in tokens)
+
+
+def _is_name(tokens: list[str]) -> bool:
+    if "username" in tokens:
+        return False
+    names = {"name", "firstname", "lastname", "middlename", "fullname", "customername", "surname"}
+    return any(token in names for token in tokens)
 
 
 def _hint_tokens(hint: str) -> list[str]:
