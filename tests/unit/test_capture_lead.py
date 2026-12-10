@@ -187,6 +187,182 @@ async def test_capture_refuses_name_left_in_closing_script(monkeypatch: pytest.M
     await redis.aclose()
 
 
+def _enrollment_lead(tag: str, label: str, meta_key: str, value: str, question: str) -> dict:
+    return {
+        "status": "success",
+        "isValid": True,
+        "questions": [{"question": question}],
+        "tags": {
+            "5001": {
+                tag: value,
+                "enrollment_tags": {
+                    tag: {
+                        "field_id": 1,
+                        "label": label,
+                        "meta_key": meta_key,
+                        "value": value,
+                    },
+                    "[CUSTOMER_NAME]": {
+                        "field_id": 2,
+                        "label": "Customer Name",
+                        "meta_key": "value",
+                        "value": _TOKEN,
+                    },
+                },
+            }
+        },
+    }
+
+
+async def _capture_lead(monkeypatch: pytest.MonkeyPatch, lead: dict, call_sid: str):
+    settings = _settings(monkeypatch)
+    redis = FakeAsyncRedis(decode_responses=True)
+    receipts = ReceiptStore(redis, ttl_seconds=60, wait_timeout=2, inflight_ttl=5)
+    async with httpx.AsyncClient() as http:
+        with respx.mock() as mock:
+            mock.post("https://tpv.example/api/ai-agent/validate-client").mock(
+                return_value=httpx.Response(200, json={"status": "success", "isValid": True})
+            )
+            mock.post("https://tpv.example/api/ai-agent/validate-agent").mock(
+                return_value=httpx.Response(200, json={"status": "success", "isValid": True})
+            )
+            mock.post("https://tpv.example/api/ai-agent/validate-lead").mock(
+                return_value=httpx.Response(200, json=lead)
+            )
+            code, lines, body = await capture_lead.capture(
+                settings=settings,
+                http=http,
+                receipts=receipts,
+                client_id=161,
+                agent_id="AG9",
+                lead_reference="REF9",
+                call_sid=call_sid,
+            )
+    await redis.aclose()
+    return code, lines, body
+
+
+@pytest.mark.asyncio
+async def test_capture_keeps_relationship_shared_with_question_and_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tag = "[RELATIONSHIP TO ACCOUNT HOLDER]"
+    lead = _enrollment_lead(
+        tag,
+        "Relationship",
+        "relationship",
+        "Account Holder",
+        "Is the Account Holder present?",
+    )
+    code, lines, body = await _capture_lead(monkeypatch, lead, "CA_CAPTURE_REL")
+    assert code == 0
+    assert body is not None
+    assert "redaction residual" not in "\n".join(lines)
+    kept = body["tags"]["5001"]["enrollment_tags"][tag]
+    assert kept["value"] == "Account Holder"
+    assert tag in body["tags"]["5001"]
+    assert body["questions"][0]["question"] == "Is the Account Holder present?"
+    assert body["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["value"] != _TOKEN
+
+
+@pytest.mark.asyncio
+async def test_capture_keeps_language_shared_with_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lead = _enrollment_lead(
+        "[LANGUAGE]",
+        "Language",
+        "language",
+        "English",
+        "Do you prefer English?",
+    )
+    code, lines, body = await _capture_lead(monkeypatch, lead, "CA_CAPTURE_LANG")
+    assert code == 0
+    assert body is not None
+    assert "redaction residual" not in "\n".join(lines)
+    assert body["tags"]["5001"]["enrollment_tags"]["[LANGUAGE]"]["value"] == "English"
+    assert body["questions"][0]["question"] == "Do you prefer English?"
+    assert body["tags"]["5001"]["enrollment_tags"]["[CUSTOMER_NAME]"]["value"] != _TOKEN
+
+
+@pytest.mark.asyncio
+async def test_capture_allows_mary_inside_maryland(monkeypatch: pytest.MonkeyPatch) -> None:
+    lead = _enrollment_lead(
+        "[FIRST_NAME]",
+        "First Name",
+        "first_name",
+        "Mary",
+        "Do you live in Maryland?",
+    )
+    lead["tags"]["5001"]["[FIRST_NAME]"] = "Maryland"
+    code, lines, body = await _capture_lead(monkeypatch, lead, "CA_CAPTURE_MARY")
+    assert code == 0
+    assert body is not None
+    assert "redaction residual" not in "\n".join(lines)
+    assert body["questions"][0]["question"] == "Do you live in Maryland?"
+    assert body["tags"]["5001"]["enrollment_tags"]["[FIRST_NAME]"]["value"] != "Mary"
+
+
+@pytest.mark.asyncio
+async def test_capture_allows_city_name_shared_with_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    lead = {
+        "status": "success",
+        "isValid": True,
+        "questions": [{"question": "Please confirm the service address."}],
+        "tags": {
+            "5001": {
+                "enrollment_tags": {
+                    "[SERVICE ADDRESS]": {
+                        "field_id": 31,
+                        "label": "Service Address",
+                        "meta_key": "service_address_1",
+                        "value": "10 Broadway",
+                        "field_details": [
+                            {"meta_key": "service_address_1", "meta_value": "10 Broadway"},
+                            {"meta_key": "city", "meta_value": "New York"},
+                            {"meta_key": "zip", "meta_value": "10001"},
+                            {"meta_key": "service_state", "meta_value": "New York"},
+                            {"meta_key": "billing_state", "meta_value": "New York"},
+                            {"meta_key": "short_state", "meta_value": "NY"},
+                            {"meta_key": "country", "meta_value": "United States"},
+                        ],
+                    }
+                }
+            }
+        },
+    }
+    code, lines, body = await _capture_lead(monkeypatch, lead, "CA_CAPTURE_NY")
+    assert code == 0
+    assert body is not None
+    assert "redaction residual" not in "\n".join(lines)
+    details = body["tags"]["5001"]["enrollment_tags"]["[SERVICE ADDRESS]"]["field_details"]
+    assert details[1]["meta_value"] != "New York"
+    assert details[3]["meta_value"] == "New York"
+    assert details[4]["meta_value"] == "New York"
+    assert details[6]["meta_value"] == "United States"
+
+
+@pytest.mark.asyncio
+async def test_capture_blocks_surname_left_in_closing_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lead = _enrollment_lead(
+        "[LAST_NAME]",
+        "Last Name",
+        "last_name",
+        "Hartley",
+        "Please confirm the last name.",
+    )
+    del lead["tags"]["5001"]["[LAST_NAME]"]
+    lead["closingScripts"] = {"verificationMessage": "Thank you, Hartley."}
+    code, lines, body = await _capture_lead(monkeypatch, lead, "CA_CAPTURE_SURNAME")
+    assert code == 1
+    assert body is None
+    joined = "\n".join(lines)
+    assert "$.closingScripts.verificationMessage" in joined
+    assert "hartley" not in joined.casefold()
+
+
 @pytest.mark.asyncio
 async def test_capture_stops_when_client_is_not_valid(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = _settings(monkeypatch)

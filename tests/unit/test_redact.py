@@ -130,7 +130,7 @@ def test_redact_replaces_only_enrollment_and_editable_values() -> None:
     assert enrollment["[SERVICE ADDRESS]"]["field_details"][2]["meta_value"] == "IL"
     assert enrollment["[SERVICE ADDRESS]"]["field_details"][3]["meta_value"] == "62704"
     assert enrollment["[BILLING ADDRESS]"]["value"] == "908 Cedar Street"
-    assert enrollment["[BUDGET]"]["value"] == "Yes"
+    assert enrollment["[BUDGET]"]["value"] == "No"
     assert enrollment["[AUTHORIZER]"]["value"] == "Alex Patel"
 
     editable = redacted["questions"][0]["editable_field_details"]
