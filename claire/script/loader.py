@@ -1,12 +1,18 @@
 """validate-lead response -> LeadScript, plus rendering, eligibility and disposition selection.
 
-Handover sections 4 and 6.5. Every check that fails raises ScriptPreflightError: the call must not
-enter the customer stage with a script that is not fully understood (never guess).
+Handover sections 4 and 6.5, checked against a real newdev response (client 161,
+tests/fixtures/validate_lead_real.json). Every check that fails raises ScriptPreflightError: the
+call must not enter the customer stage with a script that is not fully understood.
 
-ASSUMED raw shapes (confirm against a captured validate-lead fixture, Phase 3):
-- question_conditions: [{"leadId": int, "questionId": int, "answer": "positive"|<literal>}]
-- editable_field_details: [{"field_id": int, "label": str, "meta_key": str, "tag": "[EMAIL]"}]
-- dispositions: {"verified": [{"id": int, "description": str}], "decline": [...], "hangup": [...]}
+Real shapes:
+- editable_field_details: [{"field_id", "field_label", "field_meta_details": [{"meta_key",
+  "meta_value"}]}]
+- tags[leadId]: plain tags (values may be null or numbers) + "enrollment_tags": {"[TAG]":
+  {"field_id", "label", "value", "meta_key"?, "field_details"?: [{"meta_key", "meta_value"}]}}
+- dispositions: {"verified" | "decline" | "hangup": [{"id", "type", "description"}]}
+- Open-ended questions end with an agent-only hint naming the expected value, e.g.
+  "Please state your first and last name. ([ACCOUNT HOLDER FULL NAME])". The hint is never spoken.
+ASSUMED (not seen yet): question_conditions: [{"leadId", "questionId", "answer"}].
 """
 
 from __future__ import annotations
@@ -19,6 +25,7 @@ from pydantic import BaseModel, Field
 from claire.domain.models import (
     Condition,
     Disposition,
+    EditableField,
     EnrollmentTag,
     IdentityKind,
     LeadScript,
@@ -27,23 +34,20 @@ from claire.domain.models import (
 )
 
 TAG = re.compile(r"\[[^\[\]]+\]")
+HINT = re.compile(r"\s*\(\s*(?:\[[^\[\]]+\]\s*)+\)")
 
 QTYPES = {
-    "yes_no": QuestionType.YES_NO,
-    "yes/no": QuestionType.YES_NO,
-    "yesno": QuestionType.YES_NO,
-    "open_ended": QuestionType.OPEN_ENDED,
-    "open-ended": QuestionType.OPEN_ENDED,
-    "open": QuestionType.OPEN_ENDED,
-    "statement": QuestionType.STATEMENT,
-    "disclosure": QuestionType.STATEMENT,
-    "info": QuestionType.STATEMENT,
-}
+    "yes_no": QuestionType.YES_NO, "yes/no": QuestionType.YES_NO, "yesno": QuestionType.YES_NO,
+    "open_ended": QuestionType.OPEN_ENDED, "open-ended": QuestionType.OPEN_ENDED,
+    "open": QuestionType.OPEN_ENDED, "statement": QuestionType.STATEMENT,
+    "disclosure": QuestionType.STATEMENT, "info": QuestionType.STATEMENT,
+}  # fmt: skip
 
 IDENTITY_KEYWORDS: list[tuple[IdentityKind, tuple[str, ...]]] = [
     (IdentityKind.EMAIL, ("email", "e-mail")),
     (IdentityKind.DOB, ("birth", "dob")),
     (IdentityKind.PHONE, ("phone", "mobile", "telephone")),
+    (IdentityKind.ACCOUNT_NUMBER, ("account number", "account no")),
     (IdentityKind.ADDRESS, ("address", "street", "zip")),
     (IdentityKind.NAME, ("name",)),
 ]
@@ -75,12 +79,21 @@ def _identity_of(text: str) -> IdentityKind | None:
     return None
 
 
-def edit_meta_key(tag: EnrollmentTag) -> str:
-    """edit-tag.metaKey: the tag's meta_key, except the generic "value" maps to the label slug
+def _str(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def edit_meta_key(meta_key: str, label: str) -> str:
+    """edit-tag.metaKey: the field's meta_key, except the generic "value" maps to the label slug
     ("Email" -> "email"), as in the current backend (handover 6.2)."""
-    if tag.meta_key and tag.meta_key != "value":
-        return tag.meta_key
-    return re.sub(r"[^a-z0-9]+", "_", tag.label.lower()).strip("_")
+    if meta_key and meta_key != "value":
+        return meta_key
+    return re.sub(r"[^a-z0-9]+", "_", label.lower()).strip("_")
+
+
+def spoken_template(text: str) -> str:
+    """Drop agent-only hints such as " ([ACCOUNT HOLDER FULL NAME])" from what Claire says."""
+    return HINT.sub("", text).strip()
 
 
 def _tag_values(script: LeadScript, lead_id: int | None) -> dict[str, str]:
@@ -95,7 +108,8 @@ def _tag_values(script: LeadScript, lead_id: int | None) -> dict[str, str]:
 
 
 def render(script: LeadScript, text: str, lead_id: int | None = None) -> str:
-    """Replace every [TAG] with the lead's current value. Unknown tag -> ScriptPreflightError."""
+    """Replace every [TAG] with the lead's current value (null -> empty) and tidy spacing.
+    Unknown tag -> ScriptPreflightError."""
     values = _tag_values(script, lead_id)
 
     def sub(m: re.Match) -> str:
@@ -103,12 +117,27 @@ def render(script: LeadScript, text: str, lead_id: int | None = None) -> str:
             raise ScriptPreflightError(f"unresolved tag {m.group(0)}")
         return values[m.group(0)]
 
-    return TAG.sub(sub, text)
+    out = TAG.sub(sub, text)
+    out = re.sub(r"\s+([.,?!])", r"\1", out)
+    return re.sub(r"\s{2,}", " ", out).strip()
 
 
-def apply_edit(script: LeadScript, lead_id: int, tag: str, value: str) -> None:
-    """After an ACKNOWLEDGED edit-tag: update the local value so later text uses it."""
-    script.enrollment[lead_id][tag].value = value
+def apply_edits(script: LeadScript, lead_id: int, field_id: int, changes: dict[str, str]) -> None:
+    """After ACKNOWLEDGED edit-tag call(s): update every local copy of the changed metas
+    (editable field details, enrollment tag values and composite parts)."""
+    for q in script.questions:
+        for f in q.editable_fields:
+            if f.field_id == field_id:
+                f.metas.update({k: v for k, v in changes.items() if k in f.metas})
+    for tag in script.enrollment.get(lead_id, {}).values():
+        if tag.field_id != field_id:
+            continue
+        if tag.meta_key in changes:
+            tag.value = changes[tag.meta_key]
+        if tag.parts:
+            tag.parts.update({k: v for k, v in changes.items() if k in tag.parts})
+            if "value" in changes and not any(k in tag.parts for k in changes):
+                tag.value = changes["value"]
 
 
 def eligible(q: Question, outcomes: dict[str, str]) -> bool:
@@ -120,6 +149,36 @@ def eligible(q: Question, outcomes: dict[str, str]) -> bool:
 
 
 # ---------------------------------------------------------------- loading
+
+
+def _enrollment(block: dict[str, Any]) -> dict[str, EnrollmentTag]:
+    out = {}
+    for tag, meta in (block.get("enrollment_tags") or {}).items():
+        out[tag] = EnrollmentTag(
+            tag=tag,
+            field_id=int(meta["field_id"]),
+            label=_str(meta.get("label")),
+            meta_key=_str(meta.get("meta_key")) or "value",
+            value=_str(meta.get("value")),
+            parts={
+                _str(d.get("meta_key")): _str(d.get("meta_value"))
+                for d in meta.get("field_details") or []
+            },
+        )
+    return out
+
+
+def _identity_tag(
+    kind: IdentityKind, tags: dict[str, EnrollmentTag], prefer: list[str]
+) -> str | None:
+    """The enrollment tag holding the expected value: a hinted tag first, else the composite /
+    top-level tag of that kind (e.g. "[ACCOUNT HOLDER FULL NAME]", not "... -> FIRST NAME")."""
+    for tag in prefer:
+        if tag in tags and _identity_of(f"{tag} {tags[tag].label}") == kind:
+            return tag
+    candidates = [t for t, m in tags.items() if _identity_of(f"{t} {m.label}") == kind]
+    candidates.sort(key=lambda t: ("->" in t, not tags[t].parts))
+    return candidates[0] if candidates else None
 
 
 def load_lead(raw: dict[str, Any]) -> LeadScript:
@@ -135,17 +194,8 @@ def load_lead(raw: dict[str, Any]) -> LeadScript:
     enrollment: dict[int, dict[str, EnrollmentTag]] = {}
     for lid_str, block in (raw.get("tags") or {}).items():
         lid = int(lid_str)
-        tags[lid] = {k: str(v) for k, v in block.items() if k != "enrollment_tags"}
-        enrollment[lid] = {
-            tag: EnrollmentTag(
-                tag=tag,
-                field_id=int(meta["field_id"]),
-                label=str(meta.get("label", "")),
-                meta_key=str(meta.get("meta_key", "value")),
-                value=str(meta.get("value", "")),
-            )
-            for tag, meta in (block.get("enrollment_tags") or {}).items()
-        }
+        tags[lid] = {k: _str(v) for k, v in block.items() if k != "enrollment_tags"}
+        enrollment[lid] = _enrollment(block)
 
     questions: list[Question] = []
     seen: set[str] = set()
@@ -154,24 +204,27 @@ def load_lead(raw: dict[str, Any]) -> LeadScript:
         key = f"{lead_id}:{qid}"
         if key in seen:
             raise ScriptPreflightError(f"duplicate question {key}")
-        qtype = QTYPES.get(str(rq.get("question_type", "")).strip().lower())
+        qtype = QTYPES.get(_str(rq.get("question_type")).strip().lower())
         if qtype is None:
             raise ScriptPreflightError(f"{key}: unknown question_type {rq.get('question_type')!r}")
-        pos, neg = str(rq.get("positive_ans") or ""), str(rq.get("negative_ans") or "")
+        pos, neg = _str(rq.get("positive_ans")), _str(rq.get("negative_ans"))
         if qtype != QuestionType.STATEMENT and (not pos or not neg):
             raise ScriptPreflightError(f"{key}: positive_ans / negative_ans missing")
+        text = _str(rq.get("question"))
 
-        lead_tags = enrollment.get(lead_id, {})
-        editable_tags = []
-        for d in rq.get("editable_field_details") or []:
-            tag = d.get("tag") or next(
-                (t for t, m in lead_tags.items() if m.field_id == int(d.get("field_id", -1))), None
+        editable_fields = [
+            EditableField(
+                field_id=int(d["field_id"]),
+                label=_str(d.get("field_label") or d.get("label")),
+                metas={
+                    _str(m.get("meta_key")): _str(m.get("meta_value"))
+                    for m in d.get("field_meta_details") or []
+                },
             )
-            if tag not in lead_tags:
-                raise ScriptPreflightError(f"{key}: editable field not in enrollment tags")
-            editable_tags.append(tag)
+            for d in rq.get("editable_field_details") or []
+        ]
         is_editable = bool(int(rq.get("is_editable") or 0))
-        if is_editable and not editable_tags:
+        if is_editable and not any(f.metas for f in editable_fields):
             raise ScriptPreflightError(f"{key}: editable question without editable fields")
 
         conditions = []
@@ -179,7 +232,7 @@ def load_lead(raw: dict[str, Any]) -> LeadScript:
             target = f"{int(c['leadId'])}:{int(c['questionId'])}"
             if target not in seen:
                 raise ScriptPreflightError(f"{key}: condition on later/unknown question {target}")
-            ans = str(c.get("answer", "")).strip()
+            ans = _str(c.get("answer")).strip()
             target_q = next(q for q in questions if q.key == target)
             if ans.lower() == "positive" or ans == target_q.positive_ans:
                 expected = "positive"
@@ -189,39 +242,38 @@ def load_lead(raw: dict[str, Any]) -> LeadScript:
                 raise ScriptPreflightError(f"{key}: condition answer {ans!r} not understood")
             conditions.append(Condition(question_key=target, expected=expected))
 
+        lead_tags = enrollment.get(lead_id, {})
         identity, identity_tag = None, None
         if qtype == QuestionType.OPEN_ENDED:
-            candidates = editable_tags + TAG.findall(rq.get("question", ""))
-            for tag in candidates:
+            hinted = [t for h in HINT.findall(text) for t in TAG.findall(h)]
+            for tag in hinted + TAG.findall(text):
                 meta = lead_tags.get(tag)
-                kind = _identity_of(f"{tag} {meta.label if meta else ''}")
-                if kind and meta:
-                    identity, identity_tag = kind, tag
+                if meta and (kind := _identity_of(f"{tag} {meta.label}")):
+                    identity = kind
                     break
             if identity is None:
-                kind = _identity_of(rq.get("question", ""))
-                if kind:
-                    identity_tag = next(
-                        (t for t, m in lead_tags.items() if _identity_of(f"{t} {m.label}") == kind),
-                        None,
-                    )
-                    if identity_tag is None:
-                        raise ScriptPreflightError(f"{key}: no enrollment value for {kind}")
-                    identity = kind
+                identity = _identity_of(spoken_template(text))
+            if identity is None and editable_fields:
+                identity = _identity_of(editable_fields[0].label)
+            if identity is not None:
+                identity_tag = _identity_tag(identity, lead_tags, hinted)
+                if identity_tag is None:
+                    raise ScriptPreflightError(f"{key}: no enrollment value for {identity}")
 
         questions.append(
             Question(
                 lead_id=lead_id,
                 question_id=qid,
-                text=str(rq.get("question", "")),
+                text=text,
+                spoken=spoken_template(text),
                 qtype=qtype,
                 positive_ans=pos,
                 negative_ans=neg,
                 is_editable=is_editable,
                 continue_on_negative=bool(int(rq.get("continue_on_negative_answer") or 0)),
-                condition_operator=str(rq.get("condition_operator") or "AND").upper(),
+                condition_operator=_str(rq.get("condition_operator") or "AND").upper(),
                 conditions=conditions,
-                editable_tags=editable_tags,
+                editable_fields=editable_fields,
                 identity=identity,
                 identity_tag=identity_tag,
             )
@@ -232,7 +284,7 @@ def load_lead(raw: dict[str, Any]) -> LeadScript:
         cat: [
             Disposition(
                 id=int(d.get("id", d.get("dispositionId"))),
-                description=str(d.get("description", d.get("name", ""))),
+                description=_str(d.get("description", d.get("name"))),
             )
             for d in items
         ]
@@ -245,11 +297,11 @@ def load_lead(raw: dict[str, Any]) -> LeadScript:
         tags=tags,
         enrollment=enrollment,
         dispositions=dispositions,
-        verification_message=str(closing.get("verificationMessage", "")),
-        decline_message=str(closing.get("declineMessage", "")),
+        verification_message=_str(closing.get("verificationMessage")),
+        decline_message=_str(closing.get("declineMessage")),
     )
-    for q in questions:  # every tag must resolve
-        render(script, q.text, q.lead_id)
+    for q in questions:  # every spoken tag must resolve
+        render(script, q.spoken, q.lead_id)
     render(script, script.verification_message)
     render(script, script.decline_message)
     return script

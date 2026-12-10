@@ -1,0 +1,658 @@
+{
+  "_comment": "Real TPV360 validate-lead shape (newdev, client 161, captured 2026-12-11) with a consistent fake persona. Scrambled words from the first capture restored.",
+  "status": "success",
+  "isValid": true,
+  "parentLeadId": 15368,
+  "questions": [
+    {
+      "leadId": 15368,
+      "questionId": 214973,
+      "question": "Hi, [ACCOUNT HOLDER FULL NAME -> FIRST NAME] This verification is being conducted by TPV360 and will confirm your decision to select Indra Energy as your electricity supplier. This call is being recorded for quality assurance purposes. Today’s date is [DATE] and the time is [TIME] EST. You may refuse to continue at anytime during this verification process.",
+      "positive_ans": "Continue",
+      "negative_ans": "Cancel",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "statement"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214974,
+      "question": "Do you wish to continue with this verification?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214975,
+      "question": "Please state your first and last name. ([ACCOUNT HOLDER FULL NAME])",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214976,
+      "question": "Please state the full address where you wish to enroll your electricity supply service. ([SERVICE AND BILLING ADDRESS])",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 1,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended",
+      "editable_field_details": [
+        {
+          "field_id": 2027,
+          "field_label": "Service and Billing address",
+          "field_meta_details": [
+            {
+              "meta_key": "service_address_1",
+              "meta_value": "123 Main Street"
+            },
+            {
+              "meta_key": "service_city",
+              "meta_value": "Springfield"
+            },
+            {
+              "meta_key": "service_county",
+              "meta_value": "Sangamon"
+            },
+            {
+              "meta_key": "service_state",
+              "meta_value": "Illinois"
+            },
+            {
+              "meta_key": "service_zipcode",
+              "meta_value": "62701"
+            },
+            {
+              "meta_key": "service_country",
+              "meta_value": "United States"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214978,
+      "question": "Please state your complete telephone number. ([PHONE NUMBER])",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214977,
+      "question": "Are you the account holder for the [UTILITY -> ELECTRIC] account?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 215006,
+      "question": "Please state your email address. ([EMAIL])",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 1,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended",
+      "editable_field_details": [
+        {
+          "field_id": 2026,
+          "field_label": "Email",
+          "field_meta_details": [
+            {
+              "meta_key": "value",
+              "meta_value": "priya.sharma@gmail.com"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "leadId": 15368,
+      "questionId": 215007,
+      "question": "Please state your account number. ([ACCOUNT NUMBER])",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 1,
+      "continue_on_negative_answer": 0,
+      "question_type": "open_ended",
+      "editable_field_details": [
+        {
+          "field_id": 2028,
+          "field_label": "Account Number",
+          "field_meta_details": [
+            {
+              "meta_key": "value",
+              "meta_value": "56320650-374-5"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214979,
+      "question": "Please confirm that the [UTILITY -> ELECTRIC] [ACCOUNT NUMBER TYPE -> ELECTRIC] you wish to enroll is [ACCOUNT NUMBER].",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214980,
+      "question": "Do you voluntarily agree to enroll your electricity supply service with Indra Energy?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214981,
+      "question": "Do you consent to allowing Indra Energy to obtain from your utility the information necessary to process your enrollment and provide your supply service?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214982,
+      "question": "Once the processing and acceptance by your utility company is completed, do you understand that Indra Energy will supply your electricity at an introductory rate of [RATE IN TEXT -> ELECTRIC] per [UNIT -> ELECTRIC] for [TERM -> ELECTRIC]  billing cycle(s), followed by a variable rate that is subject to change month-to-month?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214985,
+      "question": "Upon successful completion of this verification call, Indra Energy will send you the Contract Summary, Terms and Conditions and Disclosure Statement of this offer for your review. Once received, you will have 3 business days to contact Indra Energy if you wish to rescind this contract, which you may do by calling customer care at 1-888-504-6372. Do you understand?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214986,
+      "question": "Your service will continue on a month to month basis unless terminated by you or Indra and there is not a limit on how much your price may change from one billing cycle to the next. Do you understand?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214988,
+      "question": "If you have accepted Indra’s Incentive Program, do you understand that you will receive a digital $50 Prepaid Visa card as a Welcome Reward after you’ve been an Indra customer in good standing for at least 30 days?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 1,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214989,
+      "question": "Can you confirm that you received Indra Energy’s customer support contact information?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    },
+    {
+      "leadId": 15368,
+      "questionId": 214990,
+      "question": "Your supply service with Indra Energy will begin on the next available meter read date or according to your utility’s scheduled timeframe for initiating service and there is no cancellation fee and that you may cancel your service with Indra Energy at any time without penalty? Do you understand?",
+      "positive_ans": "Yes",
+      "negative_ans": "No",
+      "is_editable": 0,
+      "continue_on_negative_answer": 0,
+      "question_type": "yes_no"
+    }
+  ],
+  "dispositions": {
+    "hangup": [
+      {
+        "id": 262,
+        "type": "hangup",
+        "description": "Call Disconnected by Agent"
+      }
+    ],
+    "decline": [
+      {
+        "id": 263,
+        "type": "decline",
+        "description": "Lead declined by Agent"
+      },
+      {
+        "id": 281,
+        "type": "decline",
+        "description": "Declined by customer"
+      }
+    ],
+    "verified": [
+      {
+        "id": 279,
+        "type": "verified",
+        "description": "Tele Lead Successfully Verified by TPV agent"
+      }
+    ]
+  },
+  "tags": {
+    "15368": {
+      "[DATE]": "December 10th, 2026",
+      "[TIME]": "03:51 PM",
+      "[LEAD ID]": "1010000000222",
+      "[VERIFICATION CODE]": "W000000002217",
+      "[CHANNEL]": "tele",
+      "[SALES CENTER]": "Indra energy Newyork",
+      "[SALES CENTER LOCATION]": "Newyork",
+      "[SALES AGENT NAME]": "AI Agent2",
+      "[NUMBER OF ACCOUNT NUMBERS]": 1,
+      "[BRAND -> ELECTRIC]": "Indra Energy",
+      "[BRAND CONTACT -> ELECTRIC]": "9400431126",
+      "[RATE -> ELECTRIC]": "0.222",
+      "[RATE IN CENT -> ELECTRIC]": 22.2,
+      "[RATE IN TEXT -> ELECTRIC]": " twenty-two point two cents",
+      "[RATE IN TEXT SPANISH -> ELECTRIC]": " veintidós punto dos centavos",
+      "[TERM -> ELECTRIC]": "11",
+      "[TERM IN TEXT -> ELECTRIC]": "eleven",
+      "[MSF -> ELECTRIC]": "0",
+      "[MSF IN TEXT -> ELECTRIC]": "zero dollars",
+      "[ETF -> ELECTRIC]": "0",
+      "[ETF IN TEXT -> ELECTRIC]": "zero dollars",
+      "[ETF IN TEXT SPANISH -> ELECTRIC]": "cero dolares",
+      "[UTILITY -> ELECTRIC]": "MD Indra energy",
+      "[UTILITY CONTACT -> ELECTRIC]": null,
+      "[UTILITY ABBREVIATION -> ELECTRIC]": "MDI",
+      "[PROGRAM -> ELECTRIC]": "MD Indra program 1",
+      "[PLAN NAME -> ELECTRIC]": "MD Indra program 1",
+      "[PROGRAM CODE -> ELECTRIC]": "MD Indra",
+      "[ACCOUNT NUMBER TYPE -> ELECTRIC]": "",
+      "[SECONDARY RATE -> ELECTRIC]": null,
+      "[SECONDARY RATE IN TEXT -> ELECTRIC]": null,
+      "[SECONDARY RATE IN TEXT SPANISH -> ELECTRIC]": null,
+      "[SECONDARY TERM -> ELECTRIC]": null,
+      "[TOTAL TERM -> ELECTRIC]": "12",
+      "[RATE TYPE -> ELECTRIC]": "Variable",
+      "[PTC END DATE -> ELECTRIC]": null,
+      "[PTC RATE -> ELECTRIC]": null,
+      "[RATEZONE -> ELECTRIC]": null,
+      "[UNIT -> ELECTRIC]": "KWH",
+      "[CUSTOMER TYPE -> ELECTRIC]": "Residential",
+      "enrollment_tags": {
+        "[EMAIL]": {
+          "field_id": 2026,
+          "label": "Email",
+          "value": "priya.sharma@gmail.com",
+          "meta_key": "value"
+        },
+        "[ACCOUNT HOLDER FULL NAME -> FIRST NAME]": {
+          "field_id": 2021,
+          "label": "Account Holder Full Name",
+          "value": "Priya",
+          "meta_key": "first_name"
+        },
+        "[ACCOUNT HOLDER FULL NAME -> MIDDLE NAME]": {
+          "field_id": 2021,
+          "label": "Account Holder Full Name",
+          "value": "",
+          "meta_key": "middle_initial"
+        },
+        "[ACCOUNT HOLDER FULL NAME -> LAST NAME]": {
+          "field_id": 2021,
+          "label": "Account Holder Full Name",
+          "value": "Sharma",
+          "meta_key": "last_name"
+        },
+        "[ACCOUNT HOLDER FULL NAME]": {
+          "field_id": 2021,
+          "label": "Account Holder Full Name",
+          "value": "Priya Sharma",
+          "field_details": [
+            {
+              "meta_key": "first_name",
+              "meta_value": "Priya"
+            },
+            {
+              "meta_key": "last_name",
+              "meta_value": "Sharma"
+            }
+          ]
+        },
+        "[AUTHORIZER'S NAME -> FIRST NAME]": {
+          "field_id": 2024,
+          "label": "Authorizer's Name",
+          "value": "Priya",
+          "meta_key": "first_name"
+        },
+        "[AUTHORIZER'S NAME -> MIDDLE NAME]": {
+          "field_id": 2024,
+          "label": "Authorizer's Name",
+          "value": "",
+          "meta_key": "middle_initial"
+        },
+        "[AUTHORIZER'S NAME -> LAST NAME]": {
+          "field_id": 2024,
+          "label": "Authorizer's Name",
+          "value": "Sharma",
+          "meta_key": "last_name"
+        },
+        "[AUTHORIZER'S NAME]": {
+          "field_id": 2024,
+          "label": "Authorizer's Name",
+          "value": "Priya Sharma",
+          "field_details": [
+            {
+              "meta_key": "first_name",
+              "meta_value": "Priya"
+            },
+            {
+              "meta_key": "last_name",
+              "meta_value": "Sharma"
+            }
+          ]
+        },
+        "[PHONE NUMBER]": {
+          "field_id": 2025,
+          "label": "Phone Number",
+          "value": "1-217-555-0123",
+          "meta_key": "value"
+        },
+        "[LANGUAGE]": {
+          "field_id": 2019,
+          "label": "Language",
+          "value": "English",
+          "meta_key": "value"
+        },
+        "[RELATIONSHIP TO ACCOUNT HOLDER]": {
+          "field_id": 2023,
+          "label": "Relationship to Account Holder",
+          "value": "Account Holder",
+          "meta_key": "value"
+        },
+        "[BUDGET BILLING]": {
+          "field_id": 2030,
+          "label": "Budget Billing",
+          "value": "No",
+          "meta_key": "value"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICEADDRESSLINE1]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "123 Main Street",
+          "meta_key": "service_address_1",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICEADDRESSLINE2]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "",
+          "meta_key": "service_address_2",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICECITY]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "Springfield",
+          "meta_key": "service_city",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICECOUNTY]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "Sangamon",
+          "meta_key": "service_county",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICESTATE]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "Illinois",
+          "meta_key": "service_state",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICEZIPCODE]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "62701",
+          "meta_key": "service_zipcode",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICECOUNTRY]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "United States",
+          "meta_key": "service_country",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SHORTSERVICESTATE]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "IL",
+          "meta_key": "short_service_state",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICELAT]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "39.7817",
+          "meta_key": "service_lat",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICELNG]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "-89.6501",
+          "meta_key": "service_lng",
+          "address_type": "service"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGADDRESSLINE1]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "123 Main Street",
+          "meta_key": "billing_address_1",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGADDRESSLINE2]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "",
+          "meta_key": "billing_address_2",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGCITY]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "Springfield",
+          "meta_key": "billing_city",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGCOUNTY]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "Sangamon",
+          "meta_key": "billing_county",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGSTATE]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "Illinois",
+          "meta_key": "billing_state",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGZIPCODE]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "62701",
+          "meta_key": "billing_zipcode",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGCOUNTRY]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "United States",
+          "meta_key": "billing_country",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGLAT]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "39.7817",
+          "meta_key": "billing_lat",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLINGLNG]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "-89.6501",
+          "meta_key": "billing_lng",
+          "address_type": "billing"
+        },
+        "[SERVICE AND BILLING ADDRESS -> SERVICE ADDRESS]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "123 Main Street, Springfield, Sangamon, Illinois, 62701, United States",
+          "address_type": "service",
+          "field_details": [
+            {
+              "meta_key": "service_address_1",
+              "meta_value": "123 Main Street"
+            },
+            {
+              "meta_key": "service_city",
+              "meta_value": "Springfield"
+            },
+            {
+              "meta_key": "service_county",
+              "meta_value": "Sangamon"
+            },
+            {
+              "meta_key": "service_state",
+              "meta_value": "Illinois"
+            },
+            {
+              "meta_key": "service_zipcode",
+              "meta_value": "62701"
+            },
+            {
+              "meta_key": "service_country",
+              "meta_value": "United States"
+            }
+          ],
+          "field_type": "address"
+        },
+        "[SERVICE AND BILLING ADDRESS]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "123 Main Street, Springfield, Sangamon, Illinois, 62701, United States",
+          "address_type": "service",
+          "field_details": [
+            {
+              "meta_key": "service_address_1",
+              "meta_value": "123 Main Street"
+            },
+            {
+              "meta_key": "service_city",
+              "meta_value": "Springfield"
+            },
+            {
+              "meta_key": "service_county",
+              "meta_value": "Sangamon"
+            },
+            {
+              "meta_key": "service_state",
+              "meta_value": "Illinois"
+            },
+            {
+              "meta_key": "service_zipcode",
+              "meta_value": "62701"
+            },
+            {
+              "meta_key": "service_country",
+              "meta_value": "United States"
+            }
+          ],
+          "field_type": "address"
+        },
+        "[SERVICE AND BILLING ADDRESS -> BILLING ADDRESS]": {
+          "field_id": 2027,
+          "label": "Service and Billing address",
+          "value": "123 Main Street, Springfield, Sangamon, Illinois, 62701, United States",
+          "address_type": "billing",
+          "field_details": [
+            {
+              "meta_key": "billing_address_1",
+              "meta_value": "123 Main Street"
+            },
+            {
+              "meta_key": "billing_city",
+              "meta_value": "Springfield"
+            },
+            {
+              "meta_key": "billing_county",
+              "meta_value": "Sangamon"
+            },
+            {
+              "meta_key": "billing_state",
+              "meta_value": "Illinois"
+            },
+            {
+              "meta_key": "billing_zipcode",
+              "meta_value": "62701"
+            },
+            {
+              "meta_key": "billing_country",
+              "meta_value": "United States"
+            }
+          ],
+          "field_type": "address"
+        },
+        "[DATE OF BIRTH]": {
+          "field_id": 2022,
+          "label": "Date Of Birth",
+          "value": "03/15/1990",
+          "meta_key": "value"
+        },
+        "[ACCOUNT NUMBER]": {
+          "field_id": 2028,
+          "label": "Account Number",
+          "value": "56320650-374-5",
+          "meta_key": "value"
+        },
+        "[NAME KEY]": {
+          "field_id": 2029,
+          "label": "Name Key",
+          "value": "em",
+          "meta_key": "value"
+        }
+      }
+    }
+  },
+  "closingScripts": {
+    "verificationMessage": "Your verification is complete. Your verification code is [VERIFICATION CODE]. If you have any questions about your selection, please call customer care at 18006758877. Thank you very much for your time and I hope you enjoy your service with Indra energy. Good bye!",
+    "declineMessage": "Thank you for using TPV360, please note your verification has been declined. Please contact Indra energy's customer service if you need further assistance. Thank you."
+  }
+}

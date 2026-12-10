@@ -1,0 +1,57 @@
+"""Spec: what Claire's TTS receives for script text, codes and addresses."""
+
+import pytest
+
+from claire.matching.address import (
+    Address,
+    address_from_parts,
+    format_address,
+    meta_part,
+    state_like,
+)
+from claire.speech import for_speech
+
+
+@pytest.mark.parametrize(
+    "text,spoken",
+    [
+        ("please call 18006758877.", "please call 1 8 0 0 6 7 5 8 8 7 7."),
+        ("code is W000000002217.", "code is W 0 0 0 0 0 0 0 0 2 2 1 7."),
+        ("enroll is 56320650-374-5.", "enroll is 5 6 3 2 0 6 5 0, 3 7 4, 5."),
+        ("at 1-217-555-0123 today", "at 1, 2 1 7, 5 5 5, 0 1 2 3 today"),
+        ("rate 0.222 or 22.2 cents", "rate 0.222 or 22.2 cents"),
+        ("a $50 card, $1000000 prize", "a $50 card, $1000000 prize"),
+        ("an 11 month plan, 12-24 months", "an 11 month plan, 12-24 months"),
+        ("Plan ABC12 and model X5", "Plan ABC12 and model X5"),
+        ("utility  , and  ok .", "utility, and ok."),
+    ],
+)
+def test_for_speech(text, spoken):
+    assert for_speech(text) == spoken
+
+
+def test_address_helpers_for_real_field_metas():
+    parts = {
+        "service_address_1": "123 Main Street",
+        "service_address_2": "",
+        "service_city": "Springfield",
+        "service_state": "Illinois",
+        "service_zipcode": "62701",
+        "billing_address_1": "9 Other Road",
+    }
+    a = address_from_parts(parts)
+    assert (a.street, a.city, a.state, a.zip) == (
+        "123 Main Street",
+        "Springfield",
+        "Illinois",
+        "62701",
+    )
+    assert format_address(a) == "123 Main Street, Springfield, Illinois 6 2 7 0 1"
+    assert format_address(Address(street="1 A St", state="IL", zip="62701")) == (
+        "1 A St, Illinois 6 2 7 0 1"
+    )
+    assert meta_part("service_zipcode") == "zip"
+    assert meta_part("billing_address_1") == "street"
+    assert meta_part("service_lat") is None
+    assert state_like("Wisconsin", "IL") == "WI"
+    assert state_like("wi", "Illinois") == "Wisconsin"

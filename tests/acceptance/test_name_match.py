@@ -49,3 +49,8 @@ def test_spelled_letters_match(spelled):
 
 def test_spelled_letters_mismatch():
     assert not match_spelled("Sharma", "S H A W")
+
+
+@pytest.mark.parametrize("record,heard", [("Priya", "Priyanka"), ("Jon", "Jonathan")])
+def test_a_longer_name_that_only_extends_the_record_is_not_a_match(record, heard):
+    assert match_name(f"{record} Sharma", f"{heard} Sharma").verdict == NameVerdict.SPELL

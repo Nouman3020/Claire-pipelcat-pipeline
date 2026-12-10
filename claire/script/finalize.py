@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from claire.domain.models import LeadScript, Outcome, SaveAnswer
 from claire.script.loader import DispositionPolicy, render, select_disposition
+from claire.speech import for_speech
 from claire.tpv.ack import TPVUncertain
 
 
@@ -44,7 +45,7 @@ class FinalResult(BaseModel):
     category: str | None = None
     disposition_id: int | None = None
     saved: list[str] = Field(default_factory=list)  # "leadId:questionId" acknowledged in this run
-    closing: str = ""  # rendered closing message to speak, when allowed
+    closing: str = ""  # rendered closing message, ready for TTS, when allowed
 
 
 def answer_key(a: SaveAnswer) -> str:
@@ -111,9 +112,9 @@ async def finalize(
 
     closing = ""
     if category == "verified":
-        closing = render(script, script.verification_message)
+        closing = for_speech(render(script, script.verification_message))
     elif category == "decline":
-        closing = render(script, script.decline_message)
+        closing = for_speech(render(script, script.decline_message))
     return FinalResult(
         status=FinalStatus.FINALIZED,
         category=category,

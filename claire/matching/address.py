@@ -308,3 +308,49 @@ def check_address(
         mismatched=mismatched,
         optional_mismatched=optional_mismatched,
     )
+
+
+_NAMES = {code: name.title() for name, code in STATES.items()}
+
+
+def state_like(value: str, like: str) -> str:
+    """Format a state the way the record does: "IL" or "Illinois"."""
+    code = norm_state(value)
+    if not code:
+        return value
+    if len(like.strip()) == 2:
+        return code
+    return _NAMES.get(code, value)
+
+
+def format_address(a: Address) -> str:
+    """Speakable one line: '123 Main Street, Apt 4, Springfield, Illinois 6 2 7 0 1'.
+    The state is said in full and the ZIP code digit by digit."""
+    state = state_like(a.state, "full name") if a.state else None
+    zip_ = " ".join(a.zip.replace(" ", "")) if a.zip else None
+    tail = " ".join(p for p in (state, zip_) if p)
+    return ", ".join(p for p in (a.street, a.unit, a.city, tail) if p)
+
+
+ADDRESS_META_PARTS = {
+    "address_1": "street", "address_2": "unit", "city": "city",
+    "county": "county", "state": "state", "zipcode": "zip",
+}  # fmt: skip
+
+
+def meta_part(meta_key: str) -> str | None:
+    """'service_city' -> 'city', 'billing_zipcode' -> 'zip', 'service_country' -> None."""
+    suffix = (
+        meta_key.split("_", 1)[1] if meta_key.startswith(("service_", "billing_")) else meta_key
+    )
+    return ADDRESS_META_PARTS.get(suffix)
+
+
+def address_from_parts(parts: dict[str, str]) -> Address:
+    """Enrollment field_details (service_* keys preferred over billing_*) -> Address."""
+    addr = Address()
+    for key in sorted(parts, key=lambda k: not k.startswith("service_")):
+        part = meta_part(key)
+        if part and parts[key] and getattr(addr, part) is None:
+            setattr(addr, part, parts[key])
+    return addr

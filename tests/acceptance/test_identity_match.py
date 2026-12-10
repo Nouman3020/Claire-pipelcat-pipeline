@@ -21,3 +21,15 @@ def test_dob_any_format():
     assert match_dob("03/15/1990", "15 March 1990")
     assert not match_dob("1990-03-15", "March 16th, 1990")
     assert not match_dob("1990-03-15", "I don't know")
+
+
+def test_account_number_ignores_dashes_spaces_case_and_spoken_digits():
+    from claire.matching.identity import match_account
+
+    assert match_account("56320650-374-5", "5632 0650 3745")
+    assert match_account(
+        "56320650-374-5", "five six three two zero six five zero three seven four five"
+    )
+    assert match_account("ab-12", "A B 1 2")
+    assert not match_account("56320650-374-5", "56320650-374-6")
+    assert not match_account("", "")

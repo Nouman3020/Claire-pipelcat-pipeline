@@ -1,4 +1,8 @@
-"""Customer-stage engine (reference implementation)."""
+"""Customer-stage engine: runs the TPV360 script one caller turn at a time.
+
+Pure Python (no Pipecat, network, LLM, clock or randomness). Spec: docs/FLOW.md and
+tests/acceptance/test_engine.py + test_engine_real.py.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +11,7 @@ from enum import StrEnum
 from pydantic import BaseModel
 
 from claire.domain.models import (
+    EditableField,
     EditTagRequest,
     Expect,
     IdentityKind,
@@ -19,8 +24,21 @@ from claire.domain.models import (
     Step,
     Turn,
 )
-from claire.matching.address import AddressSlots, AddressStatus, check_address, parse_record
+from claire.matching.address import (
+    PARTS,
+    Address,
+    AddressSlots,
+    AddressStatus,
+    address_from_parts,
+    check_address,
+    format_address,
+    meta_part,
+    norm_zip,
+    parse_record,
+    state_like,
+)
 from claire.matching.identity import (
+    match_account,
     match_dob,
     match_email,
     match_phone,
@@ -30,7 +48,7 @@ from claire.matching.identity import (
 from claire.matching.name import NameVerdict, match_name, match_spelled
 from claire.script import loader
 from claire.script import phrases as P
-from claire.speech import say_digits, spell_out
+from claire.speech import alnum, for_speech, say_digits, spell_out
 
 
 class EngineSettings(BaseModel):
@@ -54,9 +72,11 @@ class Phase(StrEnum):
     WAIT_EDIT = "wait_edit"
 
 
-def _kind_of_tag(script: LeadScript, q: Question, tag: str) -> IdentityKind | None:
-    meta = script.enrollment.get(q.lead_id, {}).get(tag)
-    return loader._identity_of(f"{tag} {meta.label if meta else ''}")
+REPEAT_LABELS = {
+    IdentityKind.PHONE: "phone number",
+    IdentityKind.DOB: "date of birth",
+    IdentityKind.ACCOUNT_NUMBER: "account number",
+}
 
 
 class CustomerEngine:
@@ -69,8 +89,8 @@ class CustomerEngine:
         self.outcome: Outcome | None = None
         self._i = -1
         self._started = False
-        self._reset_question()
         self._new_flags: list[str] = []
+        self._reset_question()
 
     # ------------------------------------------------------------ public API
     @property
@@ -134,6 +154,7 @@ class CustomerEngine:
         }[self._phase](q, turn)
 
     def on_edit_result(self, ok: bool) -> Step:
+        """Call after the edit-tag request(s) of the last Step: ok = every one acknowledged."""
         if self._phase != Phase.WAIT_EDIT:
             raise RuntimeError("no edit pending")
         self._new_flags = []
@@ -142,7 +163,8 @@ class CustomerEngine:
             self._flag(f"edit_failed:{q.key}")
             self.outcome = Outcome.INCOMPLETE
             return self._done(P.EDIT_FAILED)
-        loader.apply_edit(self.script, q.lead_id, self._edit_tag, self._candidate)
+        field = self._field(q)
+        loader.apply_edits(self.script, q.lead_id, field.field_id, self._changes)
         self._flag(f"edited:{q.key}")
         return self._positive(q, prefix=P.UPDATED)
 
@@ -176,7 +198,6 @@ class CustomerEngine:
 
     def _check_identity(self, q: Question, t: Turn) -> Step:
         kind = q.identity
-        record = self._record_value(q)
         if kind == IdentityKind.ADDRESS:
             self._phase = Phase.ADDRESS
             return self._on_address(q, t)
@@ -184,6 +205,7 @@ class CustomerEngine:
         if not heard:
             return self._unclear(q)
         if kind == IdentityKind.NAME:
+            record = self._record_name(q)
             res = match_name(record, heard, self.s.name_threshold)
             if res.verdict == NameVerdict.MATCH:
                 return self._positive(q)
@@ -199,20 +221,26 @@ class CustomerEngine:
                 part = "last name"
             self._phase = Phase.SPELL
             return self._ask(P.ASK_SPELL.format(part=part))
+        record = self._record_tag(q).value
         if kind == IdentityKind.EMAIL:
             if match_email(record, heard):
                 return self._positive(q)
             self._spell_target = record
             self._phase = Phase.SPELL
             return self._ask(P.ASK_SPELL.format(part="email address"))
-        ok = match_phone(record, heard) if kind == IdentityKind.PHONE else match_dob(record, heard)
-        if ok:
+        checks = {
+            IdentityKind.PHONE: match_phone,
+            IdentityKind.DOB: match_dob,
+            IdentityKind.ACCOUNT_NUMBER: match_account,
+        }
+        if checks[kind](record, heard):
             return self._positive(q)
-        label = "phone number" if kind == IdentityKind.PHONE else "date of birth"
-        return self._mismatch_reask(q, P.REPEAT_VALUE.format(label=label), heard)
+        return self._mismatch_reask(q, P.REPEAT_VALUE.format(label=REPEAT_LABELS[kind]), heard)
 
     def _on_spell(self, q: Question, t: Turn) -> Step:
-        spelled = (t.fields.get("spelled") or t.value or "").strip()
+        spelled = (
+            t.fields.get("spelled") or t.fields.get(q.identity.value) or t.value or ""
+        ).strip()
         if t.intent != Intent.VALUE or not spelled:
             return self._unclear(q)
         if q.identity == IdentityKind.EMAIL:
@@ -226,10 +254,11 @@ class CustomerEngine:
     def _on_address(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.NO:
             return self._negative(q)
-        if t.intent != Intent.VALUE or not t.fields:
+        if t.intent != Intent.VALUE or not any(t.fields.get(p) for p in PARTS):
             return self._unclear(q)
         self._slots.merge(t.fields)
-        record = parse_record(self._record_value(q))
+        self._heard_all.merge(t.fields)  # never cleared: latest value of every part heard
+        record = self._record_address(q)
         check = check_address(record, self._slots.heard, self.s.address_required)
         for part in check.optional_mismatched:
             self._flag(f"address_optional_mismatch:{part}")
@@ -240,7 +269,8 @@ class CustomerEngine:
             return self._ask(P.ADDRESS_ASK_MISSING.format(parts=P.list_words(words)))
         self._mismatches += 1
         if self._mismatches > self.s.mismatch_reasks:
-            return self._negative(q, flag="address_mismatch")
+            cand = self._address_candidate(q, self._heard_all.heard)
+            return self._negative(q, candidate=cand, flag="address_mismatch")
         self._slots.clear(check.mismatched)
         words = [P.PART_WORDS[p] for p in check.mismatched]
         return self._ask(P.ADDRESS_REPEAT.format(parts=P.list_words(words)))
@@ -249,21 +279,24 @@ class CustomerEngine:
         if t.intent == Intent.YES:
             self._phase = Phase.CAPTURE
             return self._ask(P.ASK_CORRECT.format(label=self._label(q)))
-        if t.intent == Intent.VALUE and self._candidate_from(q, t):
-            return self._readback(q, self._candidate_from(q, t))
+        if t.intent == Intent.VALUE and (cand := self._candidate_from(q, t)):
+            return self._readback(q, cand)
         if t.intent == Intent.NO:
             return self._refused(q)
         return self._unclear(q)
 
     def _on_capture(self, q: Question, t: Turn) -> Step:
-        if t.intent == Intent.VALUE and self._candidate_from(q, t):
-            return self._readback(q, self._candidate_from(q, t))
+        if t.intent == Intent.VALUE and (cand := self._candidate_from(q, t)):
+            return self._readback(q, cand)
         if t.intent == Intent.NO:
             return self._refused(q)
         return self._unclear(q)
 
     def _on_readback(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.YES:
+            self._changes = self._changes_for(q)
+            if not self._changes:  # the "new" value is what we already have
+                return self._positive(q)
             self._phase = Phase.PERMISSION
             return self._ask(
                 P.PERMISSION.format(label=self._label(q), value=self._spoken(q, self._candidate))
@@ -275,26 +308,29 @@ class CustomerEngine:
                 return self._refused(q)
             cand = self._candidate_from(q, t) if t.intent == Intent.VALUE else None
             if cand:
-                return self._readback(q, cand, count=False)
+                return self._readback(q, cand)
             self._phase = Phase.CAPTURE
             return self._ask(P.ASK_CORRECT.format(label=self._label(q)))
         return self._unclear(q)
 
     def _on_permission(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.YES:
-            meta = self.script.enrollment[q.lead_id][self._edit_tag]
+            field = self._field(q)
             self._phase = Phase.WAIT_EDIT
-            req = EditTagRequest(
-                lead_id=q.lead_id,
-                field_id=meta.field_id,
-                meta_key=loader.edit_meta_key(meta),
-                value=self._candidate,
-            )
+            edits = [
+                EditTagRequest(
+                    lead_id=q.lead_id,
+                    field_id=field.field_id,
+                    meta_key=loader.edit_meta_key(mk, field.label),
+                    value=value,
+                )
+                for mk, value in self._changes.items()
+            ]
             return Step(
                 say=P.HOLD_EDIT,
                 expect=Expect.NONE,
                 question_key=q.key,
-                edit=req,
+                edits=edits,
                 flags=list(self._new_flags),
             )
         if t.intent == Intent.NO:
@@ -306,9 +342,8 @@ class CustomerEngine:
         """The four is_editable x continue_on_negative cases (handover 6.3)."""
         if flag:
             self._flag(f"{flag}:{q.key}")
-        if not q.is_editable:
+        if not q.is_editable or self._field(q) is None:
             return self._negative_final(q)
-        self._edit_tag = self._edit_tag_of(q)
         if candidate:
             return self._readback(q, candidate)
         if q.continue_on_negative:
@@ -355,9 +390,11 @@ class CustomerEngine:
         self._attempts = 0
         self._mismatches = 0
         self._candidate: str | None = None
+        self._cand_address: Address | None = None
+        self._changes: dict[str, str] = {}
         self._spell_target = ""
-        self._edit_tag: str | None = None
         self._slots = AddressSlots()
+        self._heard_all = AddressSlots()
         self._asked_text = ""
         self._last_say = ""
 
@@ -388,13 +425,13 @@ class CustomerEngine:
             q = self.script.questions[self._i]
             if not loader.eligible(q, self.outcomes):
                 continue
-            text = loader.render(self.script, q.text, q.lead_id)
+            text = loader.render(self.script, q.spoken, q.lead_id)
             if q.qtype == QuestionType.STATEMENT:
-                parts.append(text)
+                parts.append(for_speech(text))
                 continue
-            self._asked_text = text
-            self._last_say = text
-            return self._step(P.join(*parts, text))
+            self._asked_text = text  # saved with the answer (rendered, hint removed)
+            self._last_say = for_speech(text)
+            return self._step(P.join(*parts, self._last_say))
 
     def _ask(self, say: str) -> Step:
         self._last_say = say
@@ -418,28 +455,45 @@ class CustomerEngine:
             flags=list(self._new_flags),
         )
 
-    def _readback(self, q: Question, value: str, count: bool = True) -> Step:
+    def _readback(self, q: Question, value: str) -> Step:
         self._candidate = value
         self._phase = Phase.READBACK
         return self._ask(P.READBACK.format(value=self._spoken(q, value)))
 
-    def _record_value(self, q: Question) -> str:
-        return self.script.enrollment[q.lead_id][q.identity_tag].value
+    # -- records and editable fields
+    def _record_tag(self, q: Question):
+        return self.script.enrollment[q.lead_id][q.identity_tag]
 
-    def _edit_tag_of(self, q: Question) -> str:
-        if q.identity_tag and q.identity_tag in q.editable_tags:
-            return q.identity_tag
-        return q.editable_tags[0]
+    def _record_name(self, q: Question) -> str:
+        tag = self._record_tag(q)
+        first, last = tag.parts.get("first_name", ""), tag.parts.get("last_name", "")
+        return f"{first} {last}".strip() or tag.value
+
+    def _record_address(self, q: Question) -> Address:
+        tag = self._record_tag(q)
+        return address_from_parts(tag.parts) if tag.parts else parse_record(tag.value)
+
+    def _field(self, q: Question) -> EditableField | None:
+        if not q.editable_fields:
+            return None
+        if q.identity_tag:
+            fid = self._record_tag(q).field_id
+            for f in q.editable_fields:
+                if f.field_id == fid:
+                    return f
+        return q.editable_fields[0]
 
     def _edit_kind(self, q: Question) -> IdentityKind | None:
         if q.identity:
             return q.identity
-        tag = self._edit_tag or (q.editable_tags[0] if q.editable_tags else None)
-        return _kind_of_tag(self.script, q, tag) if tag else None
+        field = self._field(q)
+        return loader._identity_of(field.label) if field else None
 
     def _label(self, q: Question) -> str:
-        tag = self._edit_tag or self._edit_tag_of(q)
-        return self.script.enrollment[q.lead_id][tag].label.lower()
+        if self._edit_kind(q) == IdentityKind.ADDRESS:
+            return "address"
+        field = self._field(q)
+        return field.label.lower() if field else "details"
 
     def _normalise(self, q: Question, value: str) -> str:
         kind = self._edit_kind(q)
@@ -447,33 +501,74 @@ class CustomerEngine:
             return normalize_email(value)
         if kind == IdentityKind.PHONE:
             return phone_digits(value)
+        if kind == IdentityKind.ACCOUNT_NUMBER:
+            return alnum(value).upper()
         return value.strip()
+
+    def _address_candidate(self, q: Question, heard: Address) -> str:
+        merged = self._record_address(q).model_copy()
+        for part in PARTS:
+            if getattr(heard, part):
+                setattr(merged, part, getattr(heard, part))
+        self._cand_address = merged
+        return format_address(merged)
 
     def _candidate_from(self, q: Question, t: Turn) -> str | None:
         if not q.is_editable:
             return None
         kind = self._edit_kind(q)
+        if kind == IdentityKind.ADDRESS:
+            if not any(t.fields.get(p) for p in PARTS):
+                return None
+            heard = Address(**{p: t.fields.get(p) or None for p in PARTS})
+            return self._address_candidate(q, heard)
         raw = (t.fields.get(kind.value) if kind else None) or t.value
-        if kind == IdentityKind.ADDRESS and not raw and t.fields:
-            raw = ", ".join(
-                v for k in ("street", "unit", "city", "state", "zip") if (v := t.fields.get(k))
-            )
         return self._normalise(q, raw) if raw and raw.strip() else None
 
+    def _current_value(self, q: Question) -> str:
+        field = self._field(q)
+        return next(iter(field.metas.values()), "") if field else ""
+
     def _same_as_record(self, q: Question, value: str) -> bool:
-        tag = self._edit_tag_of(q)
-        record = self.script.enrollment[q.lead_id][tag].value
-        kind = self._edit_kind(q)
+        record, kind = self._current_value(q), self._edit_kind(q)
         if kind == IdentityKind.EMAIL:
             return match_email(record, value)
         if kind == IdentityKind.PHONE:
             return match_phone(record, value)
+        if kind == IdentityKind.ACCOUNT_NUMBER:
+            return match_account(record, value)
         return record.strip().lower() == value.strip().lower()
+
+    def _changes_for(self, q: Question) -> dict[str, str]:
+        """meta_key -> new value for the editable field, only where something changes."""
+        field = self._field(q)
+        changes: dict[str, str] = {}
+        if self._edit_kind(q) == IdentityKind.ADDRESS and self._cand_address:
+            for mk, cur in field.metas.items():
+                part = meta_part(mk)
+                new = getattr(self._cand_address, part) if part else None
+                if new is None:
+                    continue
+                if part == "state":
+                    new = state_like(new, cur)
+                elif part == "zip":
+                    new = norm_zip(new) or new
+                if new != cur:
+                    changes[mk] = new
+            return changes
+        if self._edit_kind(q) == IdentityKind.NAME and {"first_name", "last_name"} <= set(
+            field.metas
+        ):
+            first, _, last = self._candidate.strip().partition(" ")
+            new = {"first_name": first, "last_name": last.split(" ")[-1] if last else ""}
+            return {k: v for k, v in new.items() if v and v != field.metas[k]}
+        mk, cur = next(iter(field.metas.items()))
+        return {} if self._same_as_record(q, self._candidate) else {mk: self._candidate}
 
     def _spoken(self, q: Question, value: str) -> str:
         kind = self._edit_kind(q)
         if kind in (IdentityKind.EMAIL, IdentityKind.NAME):
             return spell_out(value)
-        if kind == IdentityKind.PHONE:
+        if kind in (IdentityKind.PHONE, IdentityKind.ACCOUNT_NUMBER):
             return say_digits(value)
         return value

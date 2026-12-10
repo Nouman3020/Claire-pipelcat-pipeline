@@ -100,3 +100,37 @@ class _Keep(dict):
 def fill_tags(text: str, values: dict) -> str:
     """Fill {field} tags in a script line with this customer's values."""
     return text.format_map(_Keep(values))
+
+
+# Digit groups joined by hyphens with 7+ digits in all ("56320650-374-5", "1-217-555-0123").
+_GROUPED = re.compile(r"(?<![\w$.,-])\d+(?:-\d+)+(?![\w-]|[.,]\d)")
+_LONG_DIGITS = re.compile(r"(?<![\d$])(?<!\d[.,])\d{7,}(?!\d|[.,]\d)")
+# A code mixing letters and a long digit run ("W000000002217"): spell every character.
+_CODE = re.compile(r"\b(?=[A-Za-z0-9]*[A-Za-z])(?=(?:[A-Za-z]*\d){7})[A-Za-z0-9]+\b")
+
+
+def _grouped(m: re.Match) -> str:
+    groups = m.group(0).split("-")
+    if sum(len(g) for g in groups) < 7:
+        return m.group(0)
+    return ", ".join(" ".join(g) for g in groups)
+
+
+def for_speech(text: str) -> str:
+    """Prepare script text for TTS without changing its words.
+
+    - Long digit runs ("18006758877", account numbers) are read digit by digit, not as one number.
+    - Hyphenated digit groups with 7+ digits are read digit by digit, with a pause per group.
+    - Codes mixing letters with 7+ digits ("W000000002217") are spelled character by character.
+    - Repeated spaces left by empty tags are collapsed.
+    """
+    text = _CODE.sub(lambda m: " ".join(m.group(0).upper()), text)
+    text = _GROUPED.sub(_grouped, text)
+    text = _LONG_DIGITS.sub(lambda m: " ".join(m.group(0)), text)
+    text = re.sub(r"\s+([.,?!])", r"\1", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def alnum(value: str) -> str:
+    """Letters and digits only, lower case: "56320650-374-5" -> "563206503745"."""
+    return re.sub(r"[^a-z0-9]", "", value.lower())

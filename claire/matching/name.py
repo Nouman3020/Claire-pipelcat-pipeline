@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 HONORIFICS = {"mr", "mrs", "ms", "miss", "dr", "mister", "sir", "madam"}
 PHONETIC_SCORE = 0.90
+PREFIX_EXTENSION_CAP = 0.80
 
 
 class NameVerdict(StrEnum):
@@ -51,7 +52,12 @@ def token_similarity(a: str, b: str) -> float:
     ma, mb = jellyfish.metaphone(a), jellyfish.metaphone(b)
     na, nb = jellyfish.nysiis(a), jellyfish.nysiis(b)
     if (len(ma) >= 2 and ma == mb) or (len(na) >= 3 and na == nb):
-        score = max(score, PHONETIC_SCORE)
+        return max(score, PHONETIC_SCORE)
+    short, long_ = sorted((a, b), key=len)
+    if long_.startswith(short) and len(long_) - len(short) >= 3:
+        # Jaro-Winkler rewards a shared prefix: "priya" vs "priyanka" scores 0.93 but is a
+        # different name. A much longer name that only extends the record is not a match.
+        score = min(score, PREFIX_EXTENSION_CAP)
     return score
 
 

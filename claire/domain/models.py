@@ -25,16 +25,30 @@ class IdentityKind(StrEnum):
     PHONE = "phone"
     EMAIL = "email"
     DOB = "dob"
+    ACCOUNT_NUMBER = "account_number"
 
 
 class EnrollmentTag(BaseModel):
-    """One editable enrollment value, e.g. tags[leadId]["enrollment_tags"]["[EMAIL]"]."""
+    """One enrollment value, e.g. tags[leadId]["enrollment_tags"]["[EMAIL]"].
+
+    Composite tags (a full name, an address) carry their parts from `field_details`:
+    {"first_name": "Priya", "last_name": "Sharma"} or {"service_address_1": "...", ...}.
+    """
 
     tag: str  # "[EMAIL]"
     field_id: int
     label: str  # "Email"
-    meta_key: str  # "value" (raw) - see edit_meta_key()
+    meta_key: str = "value"  # absent on composite tags
     value: str
+    parts: dict[str, str] = Field(default_factory=dict)
+
+
+class EditableField(BaseModel):
+    """One entry of a question's editable_field_details: what edit-tag may change."""
+
+    field_id: int
+    label: str  # field_label, e.g. "Service and Billing address"
+    metas: dict[str, str]  # meta_key -> current value, e.g. {"service_city": "Springfield"}
 
 
 class Condition(BaseModel):
@@ -47,7 +61,8 @@ class Condition(BaseModel):
 class Question(BaseModel):
     lead_id: int
     question_id: int
-    text: str  # vendor template with [TAGS]
+    text: str  # vendor template with [TAGS], as received (saved / audited form)
+    spoken: str = ""  # template Claire speaks: text minus agent-only "([TAG])" hints
     qtype: QuestionType
     positive_ans: str = ""  # literal saved on a positive answer
     negative_ans: str = ""  # literal saved on a negative answer
@@ -55,7 +70,7 @@ class Question(BaseModel):
     continue_on_negative: bool = False
     condition_operator: str = "AND"  # "AND" | "OR"
     conditions: list[Condition] = Field(default_factory=list)
-    editable_tags: list[str] = Field(default_factory=list)  # tags from editable_field_details
+    editable_fields: list[EditableField] = Field(default_factory=list)
     identity: IdentityKind | None = None  # set for identity capture questions
     identity_tag: str | None = None  # enrollment tag holding the expected identity value
 
@@ -93,7 +108,7 @@ class Turn(BaseModel):
     """One caller turn, as interpreted by the LLM (or the yes/no fast path).
 
     fields: structured parts for identity answers, any subset of:
-      name, street, unit, city, county, state, zip, phone, email, dob, spelled
+      name, street, unit, city, county, state, zip, phone, email, dob, account_number, spelled
     value: a single free value (a corrected email, an answer to a free question)
     """
 
@@ -138,15 +153,16 @@ class EditTagRequest(BaseModel):
 class Step(BaseModel):
     """What the runtime does next.
 
-    1. If `edit` is set: call edit-tag (blocking), then engine.on_edit_result(ok) for the next step
-       (`say` is a short holding line to speak while waiting).
+    1. If `edits` is not empty: speak `say` (a short holding line), call edit-tag once per item,
+       in order (stop at the first failure), then engine.on_edit_result(all_ok) for the next step.
+       An address correction is several edit-tag calls (street, city, state, zip...).
     2. Otherwise speak `say` word for word and wait for `expect`.
     """
 
     say: str
     expect: Expect
     question_key: str | None = None
-    edit: EditTagRequest | None = None
+    edits: list[EditTagRequest] = Field(default_factory=list)
     done: bool = False
     outcome: Outcome | None = None
     flags: list[str] = Field(default_factory=list)  # new flags raised on this transition
