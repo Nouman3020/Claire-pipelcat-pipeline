@@ -24,6 +24,7 @@ from redis.asyncio import Redis
 from claire.config import Settings, get_settings, missing_required
 from claire.observability import setup_logging
 from claire.runtime.call import run_call
+from claire.runtime.close import close_call
 from claire.server.state import CallDeps, Drain, ServerState
 from claire.server.twilio import (
     TwilioAuth,
@@ -44,9 +45,8 @@ from claire.store.calls import (
     require_call_sid,
 )
 from claire.store.records import prune_records
-from claire.tpv.ack import TPVUncertain
 from claire.tpv.client import TPV360Client
-from claire.tpv.receipts import ReceiptConflict, ReceiptInFlight, ReceiptStore
+from claire.tpv.receipts import ReceiptStore
 
 # Matches Dockerfile `--timeout-graceful-shutdown` and compose `stop_grace_period`.
 GRACEFUL_SHUTDOWN_SECONDS = 1800
@@ -72,7 +72,7 @@ async def lifespan(app: FastAPI):
     missing = missing_required(settings)
     if missing:
         raise RuntimeError("missing required settings: " + ", ".join(missing))
-    setup_logging(settings.log_level)
+    setup_logging(settings.log_level, log_format=settings.log_format)
     await _prune_once(settings)
     timeout = httpx.Timeout(settings.tpv360_timeout_seconds)
     http = httpx.AsyncClient(timeout=timeout, follow_redirects=False)
@@ -260,7 +260,6 @@ async def twilio_status(request: Request) -> Response:
         logger.bind(call_sid=call_sid).error("call record unreadable")
         state = None
     if state is not None and state.stage is Stage.ENDED:
-        await _send_disconnected(server, call_sid)
         return Response(status_code=204)
     _schedule_disconnect(server, call_sid)
     return Response(status_code=204)
@@ -320,7 +319,7 @@ def _schedule_disconnect(server: ServerState, call_sid: str) -> None:
     async def wait_then_send() -> None:
         try:
             await _wait_for_ended(server.deps.calls, call_sid)
-            await _send_disconnected(server, call_sid)
+            await _close_if_still_open(server, call_sid)
             server.pending_disconnects.discard(call_sid)
         except asyncio.CancelledError:
             raise
@@ -345,21 +344,29 @@ async def _wait_for_ended(calls, call_sid: str) -> None:
         await asyncio.sleep(min(DISCONNECT_POLL_SECONDS, remaining))
 
 
-async def _send_disconnected(server: ServerState, call_sid: str) -> None:
-    claimed = await server.deps.calls.claim_disconnect_event(call_sid)
-    if not claimed:
-        return
-    disposition_id: int | None = None
+async def _close_if_still_open(server: ServerState, call_sid: str) -> None:
+    """Status backup. The media path must already have had its chance to close."""
     try:
         state = await server.deps.calls.get(call_sid)
     except CallUnreadable:
-        state = None
-    if state is not None:
-        disposition_id = state.disposition_id
+        logger.bind(call_sid=call_sid).error("call record unreadable")
+        return
+    if state is None or state.stage is Stage.ENDED:
+        return
+    settings = server.deps.settings
     try:
-        await server.deps.tpv.for_call(call_sid).call_event("disconnected", disposition_id)
-    except (TPVUncertain, ReceiptConflict, ReceiptInFlight):
-        logger.bind(call_sid=call_sid).info("disconnect event not sent")
+        tpv = server.deps.tpv.for_call(call_sid)
+    except Exception as exc:
+        logger.bind(call_sid=call_sid).error("disconnect client failed: {}", type(exc).__name__)
+        tpv = None
+    await close_call(
+        server.deps.calls,
+        call_sid=call_sid,
+        data_dir=settings.data_dir,
+        tpv=tpv,
+        flag="status_backup",
+        record_transcripts=settings.record_transcripts,
+    )
 
 
 async def _flush_disconnects(server: ServerState) -> None:
@@ -369,7 +376,7 @@ async def _flush_disconnects(server: ServerState) -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     for call_sid in list(server.pending_disconnects):
-        await _send_disconnected(server, call_sid)
+        await _close_if_still_open(server, call_sid)
         server.pending_disconnects.discard(call_sid)
 
 

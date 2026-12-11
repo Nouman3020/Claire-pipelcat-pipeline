@@ -1,0 +1,1107 @@
+"""Sales rep stage: Client ID, Agent ID, Lead Reference, then handover.
+
+Code speaks every question (`tts_say`). The LLM must not speak in a capture
+node; it only calls a tool. TPV360 is the check. There is no read-back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import re
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from loguru import logger
+from pipecat.flows.manager import FlowManager
+from pipecat.flows.types import (
+    NO_RESPONSE,
+    ContextStrategy,
+    ContextStrategyConfig,
+    FlowArgs,
+    FlowsFunctionSchema,
+    NodeConfig,
+)
+from pipecat.frames.frames import EndFrame, STTUpdateSettingsFrame, TTSSpeakFrame
+from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService
+
+from claire.config import Settings
+from claire.domain.models import LeadScript, Outcome
+from claire.observability import log_rep_id_diagnostics
+from claire.runtime.close import close_from_flow
+from claire.runtime.id_candidates import (
+    LeadBuffer,
+    build_candidates,
+    continuation_piece,
+    lead_needs_hold,
+)
+from claire.runtime.ids import MAX_ID_LENGTH, MIN_ID_LENGTH, normalize_spoken_id
+from claire.runtime.nova_id import arm_nova, disarm_nova
+from claire.runtime.pipeline import PATIENT_EOT
+from claire.script.loader import ScriptPreflightError, load_lead
+from claire.script.phrases import GENERIC_GOODBYE
+from claire.speech import ID_PATTERN
+from claire.store.calls import CallState, Stage
+from claire.tpv.ack import TPVUncertain
+
+# Spoken lines from docs/FLOW.md. Tests import these.
+ASK_CLIENT = "May I have the Client ID, please?"
+ASK_AGENT = "And the Agent ID?"
+ASK_LEAD = "And the Lead Reference number?"
+ACKS = ("Got it.", "Perfect, thanks.", "Great.", "Thank you.")
+HANDOVER_LINE = "Perfect, that's all set. Please hand the phone to the customer. I'll wait."
+HANDOVER_STILL = "I'm still here whenever the customer is ready."
+CUSTOMER_NEXT = "Thank you. The customer verification will be connected in the next update."
+HOLD_LINE = "Sure, take your time."
+HOLD_STILL = "I'm still here whenever you're ready."
+HOLD_SILENCE_SECONDS = 60.0
+NOT_FOUND = "Sorry, I couldn't find that {field}. Could you say it again, a little slower?"
+GO_ON = "Go on."
+LEAD_HOLD_S = 1.5
+_ID_NODES = frozenset({"opening", "client_id", "agent_id", "lead_reference"})
+_KIND_NODE = {"client": "client_id", "agent": "agent_id", "lead": "lead_reference"}
+NOT_HEARD = "Sorry, I didn't catch that {field}. Could you repeat it?"
+NOT_CAUGHT = "Sorry, could you say the {field} again?"
+TOO_SHORT = "Sorry, I didn't get the full {field}. Could you say it again slowly?"
+UNCERTAIN_LINE = "I'm having trouble reaching the verification system. Please call back shortly."
+PREFLIGHT_LINE = "I'm unable to load this enrollment. Please contact support."
+UNABLE_LINE = "We're unable to take this call right now. Please try again shortly."
+FILLER = "One moment."
+STILL_CHECKING = "Still checking, thank you for waiting."
+STILL_AFTER_S = 4.0
+FORMAT_MISS_CAP = 3
+
+FIELD_CLIENT = "Client ID"
+FIELD_AGENT = "Agent ID"
+FIELD_LEAD = "Lead Reference"
+
+_CLIENT_PATTERN = re.compile(r"^\d{1,12}$")
+_END_REASONS = frozenset({"asked_for_human", "refuses_to_continue", "wrong_person", "other"})
+_STREET_KEYS = ("address_1", "street")
+_CITY_KEY = "city"
+
+ROLE = (
+    "You are Claire, a verification agent on a phone call. Be brief. "
+    "In an ID capture turn, do not speak. Call exactly one tool. Never decide the next step."
+)
+_STOP = "If they ask to stop or to speak to a person, call end_call_request."
+_SIDE = (
+    "If they ask who you are or why the IDs are needed, call clarify. "
+    "If they need a moment, call hold_on. Do not invent digits. "
+)
+CLIENT_TASK = (
+    "The caller is giving a Client ID. Do not speak. "
+    "Call submit_client_id with the digits they said. " + _SIDE + _STOP
+)
+AGENT_TASK = (
+    "The caller is giving an Agent ID. Do not speak. "
+    "Call submit_agent_id with the characters they said. " + _SIDE + _STOP
+)
+LEAD_TASK = (
+    "The caller is giving a Lead Reference. Do not speak. "
+    "Call submit_lead_reference with the characters they said. " + _SIDE + _STOP
+)
+HANDOVER_TASK = (
+    "The phone is being handed to the customer. Do not speak. "
+    "When a new person speaks, call customer_ready. " + _STOP
+)
+# Gemini function-calling mode ANY is not a per-node GoogleLLMService API.
+# `tool_config` is stored on the service in `__init__` and applied to every
+# `generate_content` (`pipecat/services/google/llm.py`). Capture silence is
+# handled by code submitting the stored transcript instead.
+
+NodeResult = tuple[dict[str, str], Any]
+
+
+def opening_line(settings: Settings) -> str:
+    return f"{settings.opening_text.rstrip()} {ASK_CLIENT}"
+
+
+def acknowledged(fm: FlowManager, question: str) -> str:
+    """Next fixed acknowledgement, in order, then the unchanged question."""
+    turn = int(fm.state.get("ack_turn") or 0)
+    fm.state["ack_turn"] = turn + 1
+    return f"{ACKS[turn % len(ACKS)]} {question}"
+
+
+def clarify_facts(settings: Settings) -> dict[str, str]:
+    """Fixed facts only. Recording is included only when the opening already says so."""
+    facts = {
+        "who": "Claire is an independent verification agent.",
+        "why_ids": (
+            "The Client ID, Agent ID, and Lead Reference are needed to find the enrollment."
+        ),
+    }
+    if "recorded" in settings.opening_text.casefold():
+        facts["recording"] = "This call is recorded for quality and verification purposes."
+    return facts
+
+
+def filler_schedule(filler_after_ms: int) -> list[tuple[float, str]]:
+    """When to speak each holding line, measured from the start of the TPV call."""
+    first = max(filler_after_ms, 0) / 1000
+    marks = [(first, FILLER), (STILL_AFTER_S, STILL_CHECKING)]
+    marks.sort(key=lambda item: item[0])
+    return marks
+
+
+def enrollment_keyterms(script: LeadScript) -> list[str]:
+    """Names, street, city and email from the enrollment. Nothing else, and never logged."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for tags in script.enrollment.values():
+        for tag, item in tags.items():
+            kind = _term_kind(tag, item.label)
+            if kind == "name":
+                _add_term(terms, seen, item.value)
+                for part in item.parts.values():
+                    _add_term(terms, seen, part)
+            elif kind == "email":
+                _add_term(terms, seen, item.value)
+            elif kind == "address":
+                for key, part in item.parts.items():
+                    low = key.lower()
+                    if any(token in low for token in _STREET_KEYS) or _CITY_KEY in low:
+                        _add_term(terms, seen, part)
+    return terms
+
+
+def opening_node(settings: Settings) -> NodeConfig:
+    return _capture_node(
+        "opening",
+        opening_line(settings),
+        CLIENT_TASK,
+        _client_tool(),
+        repeat=ASK_CLIENT,
+        opening=True,
+    )
+
+
+async def submit_client_id(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    await cancel_hold(fm)
+    try:
+        return await _submit_client_id(args, fm)
+    except Exception as exc:
+        return await _handler_failed(fm, exc)
+
+
+async def submit_agent_id(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    await cancel_hold(fm)
+    try:
+        return await _submit_agent_id(args, fm)
+    except Exception as exc:
+        return await _handler_failed(fm, exc)
+
+
+async def submit_lead_reference(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    await cancel_hold(fm)
+    try:
+        return await _submit_lead_reference(args, fm)
+    except Exception as exc:
+        return await _handler_failed(fm, exc)
+
+
+_ID_RECOVER = {
+    "opening": ("client", submit_client_id),
+    "client_id": ("client", submit_client_id),
+    "agent_id": ("agent", submit_agent_id),
+    "lead_reference": ("lead", submit_lead_reference),
+}
+
+
+async def recover_capture_silence(fm: FlowManager, node: str) -> None:
+    """An ID-node reply with no tool call must not leave the caller in silence.
+
+    Code submits the stored transcript itself. Handover is not an ID field.
+    """
+    found = _ID_RECOVER.get(node)
+    if found is None or fm.state.get("ended") or fm.state.get("closed"):
+        return
+    _, handler = found
+    try:
+        _result, next_node = await handler({}, fm)
+    except Exception as exc:
+        _log(fm, "capture recover failed: {}", type(exc).__name__)
+        return
+    if next_node is None or next_node is NO_RESPONSE:
+        return
+    setter = getattr(fm, "set_node_from_config", None)
+    if callable(setter):
+        try:
+            await setter(next_node)
+            return
+        except Exception as exc:
+            _log(fm, "capture recover transition failed: {}", type(exc).__name__)
+    text = ""
+    actions = next_node.get("pre_actions", []) if isinstance(next_node, dict) else []
+    for action in actions:
+        if isinstance(action, dict) and action.get("type") in {"tts_say", "end_conversation"}:
+            spoken = action.get("text")
+            if isinstance(spoken, str):
+                text = spoken
+                break
+    if text:
+        await _speak(fm, text)
+
+
+async def customer_ready(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    """Customer is on the line. Phase 6 replaces this placeholder close."""
+    del args
+    fm.state["customer_ready"] = True
+    await cancel_handover(fm)
+    await cancel_hold(fm)
+    intro = _settings(fm).tpv360_customer_introduction.strip()
+    text = f"{intro} {CUSTOMER_NEXT}" if intro else CUSTOMER_NEXT
+    return await _end(fm, text, flag="customer_ready")
+
+
+async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    """Speak one fixed fact, then repeat the pending question. The model does not speak."""
+    del args
+    facts = clarify_facts(_settings(fm))
+    await _speak(fm, facts["why_ids"])
+    pending = fm.state.get("pending_prompt")
+    if isinstance(pending, str) and pending:
+        await _speak(fm, pending)
+    return {"facts": facts}, None
+
+
+async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    """Give the caller time. One nudge after 60s of silence, then goodbye."""
+    del args
+    await cancel_hold(fm)
+    await cancel_handover(fm)
+    fm.state["holding"] = True
+    await _speak(fm, HOLD_LINE)
+    fm.state["hold_task"] = asyncio.create_task(_hold_wait(fm))
+    return {"status": "holding"}, NO_RESPONSE
+
+
+async def end_call_request(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    reason = args.get("reason")
+    if reason not in _END_REASONS:
+        reason = "other"
+    return await _end(fm, GENERIC_GOODBYE, flag=f"end_call:{reason}")
+
+
+async def tune_stt(fm: FlowManager, keyterms: list[str], patient: bool) -> None:
+    """Mid-call Flux update. Matches reference/pipecat_1_18_patterns.py tune_stt."""
+    terms = ["Claire"]
+    for term in keyterms:
+        if term and term.casefold() != "claire" and term not in terms:
+            terms.append(term)
+    frame = STTUpdateSettingsFrame(
+        delta=DeepgramFluxSTTService.Settings(
+            keyterm=terms[:40],
+            eot_threshold=PATIENT_EOT if patient else 0.7,
+        )
+    )
+    worker = fm.state.get("worker")
+    if worker is None:
+        return
+    await worker.queue_frame(frame)
+
+
+async def tune_capture(action: dict[str, Any], fm: FlowManager) -> None:
+    patient = bool(action.get("patient", True))
+    raw = action.get("keyterms")
+    terms = list(raw) if isinstance(raw, list) else list(fm.state.get("keyterms") or [])
+    try:
+        await tune_stt(fm, terms, patient)
+    except Exception as exc:
+        _log(fm, "stt tune failed: {}", type(exc).__name__)
+
+
+async def protect_reads(action: dict[str, Any], fm: FlowManager) -> None:
+    mute = fm.state.get("mute")
+    if mute is None:
+        return
+    protected = bool(action.get("protected"))
+    mute.protected = protected
+    mute.clear_after_speech = protected
+
+
+async def arm_handover(action: dict[str, Any], fm: FlowManager) -> None:
+    del action
+    await cancel_handover(fm)
+    fm.state["handover_wait"] = True
+    fm.state["handover_task"] = asyncio.create_task(_handover_wait(fm))
+
+
+async def cancel_handover(fm: FlowManager) -> None:
+    fm.state["handover_wait"] = False
+    task = fm.state.get("handover_task")
+    if task is None or task.done() or task is asyncio.current_task():
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def cancel_hold(fm: FlowManager) -> None:
+    fm.state["holding"] = False
+    task = fm.state.get("hold_task")
+    if task is None or task.done() or task is asyncio.current_task():
+        return
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+async def remember(fm: FlowManager, fn: Callable[[CallState], None]) -> None:
+    """Best-effort Redis update. A store error must not change what Claire says."""
+    calls = fm.state.get("calls")
+    call_sid = fm.state.get("call_sid")
+    if calls is None or not isinstance(call_sid, str):
+        return
+    try:
+        await calls.update(call_sid, fn)
+    except Exception as exc:
+        _log(fm, "call record update failed: {}", type(exc).__name__)
+
+
+async def finish_call(fm: FlowManager, flag: str) -> None:
+    await close_from_flow(fm, flag=flag)
+
+
+async def hang_up(fm: FlowManager, goodbye: str) -> None:
+    worker = fm.state.get("worker")
+    if worker is None:
+        return
+    await worker.queue_frames(
+        [TTSSpeakFrame(text=goodbye, append_to_context=False), EndFrame(reason="rep-end")]
+    )
+
+
+async def _submit_client_id(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    judged = await _judge(fm, args, "client_id", "client")
+    if not isinstance(judged, str):
+        return judged
+    client_id = int(judged)
+    fm.state["client_id"] = client_id
+
+    def apply(state: CallState) -> None:
+        state.client_id = client_id
+        state.stage = Stage.REP_AGENT
+        state.attempts.update(dict(fm.state.get("attempts") or {}))
+
+    await remember(fm, apply)
+    return {"status": "ok"}, _agent_node(acknowledged(fm, ASK_AGENT))
+
+
+async def _submit_agent_id(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    client_id = fm.state.get("client_id")
+    if not isinstance(client_id, int):
+        return await _end(fm, UNCERTAIN_LINE, flag="rep_state_missing")
+    judged = await _judge(fm, args, "agent_id", "agent")
+    if not isinstance(judged, str):
+        return judged
+    cleaned = judged
+    fm.state["agent_id"] = cleaned
+
+    def apply(state: CallState) -> None:
+        state.agent_id = cleaned
+        state.stage = Stage.REP_LEAD
+        state.attempts.update(dict(fm.state.get("attempts") or {}))
+
+    await remember(fm, apply)
+    return {"status": "ok"}, _lead_node(acknowledged(fm, ASK_LEAD))
+
+
+async def _submit_lead_reference(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    client_id = fm.state.get("client_id")
+    agent_id = fm.state.get("agent_id")
+    if not isinstance(client_id, int) or not isinstance(agent_id, str):
+        return await _end(fm, UNCERTAIN_LINE, flag="rep_state_missing")
+    judged = await _judge(fm, args, "lead_reference", "lead")
+    if not isinstance(judged, str):
+        return judged
+    cleaned = judged
+    payload = fm.state.get("lead_payload")
+    if not isinstance(payload, dict):
+        return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
+    try:
+        script = load_lead(payload)
+    except ScriptPreflightError:
+        return await _end(fm, PREFLIGHT_LINE, flag="script_preflight_failed")
+    except Exception as exc:
+        _log(fm, "script preflight failed: {}", type(exc).__name__)
+        return await _end(fm, PREFLIGHT_LINE, flag="script_preflight_failed")
+    terms = enrollment_keyterms(script)
+    fm.state["script"] = script
+    fm.state["keyterms"] = terms
+    fm.state["lead_reference"] = cleaned
+    try:
+        await tune_stt(fm, terms, patient=False)
+    except Exception as exc:
+        _log(fm, "stt tune failed: {}", type(exc).__name__)
+
+    def apply(state: CallState) -> None:
+        state.lead_reference = cleaned
+        state.stage = Stage.HANDOVER
+        state.attempts.update(dict(fm.state.get("attempts") or {}))
+
+    await remember(fm, apply)
+    return {"status": "ok"}, _handover_node()
+
+
+async def _judge(fm: FlowManager, args: FlowArgs, key: str, kind: str) -> str | NodeResult:
+    """Try at most three candidates. One attempt per caller turn, not per candidate."""
+    hearing = _consume_hearing(fm, kind)
+    piece = _piece(fm, args, key, kind, hearing)
+    if kind == "lead":
+        held = _absorb_lead(fm, piece, hearing)
+        if isinstance(held, tuple):
+            _log_ids(fm, kind, hearing, candidates=[piece] if piece else [])
+            return held
+        if held is not None:
+            values = held
+        else:
+            values = _candidate_values(fm, args, key, kind, hearing)
+    else:
+        values = _candidate_values(fm, args, key, kind, hearing)
+    if not values:
+        _log_ids(fm, kind, hearing, candidates=[])
+        return await _format_problem(fm, kind, "empty")
+    accepted: str | None = None
+    tried = 0
+    for value in values[:3]:
+        if _id_problem(value, kind) is not None:
+            continue
+        tried += 1
+        try:
+            payload = await _with_filler(fm, _validate(fm, kind, value))
+        except TPVUncertain:
+            return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
+        if _is_valid(payload):
+            accepted = value
+            if kind == "lead":
+                fm.state["lead_payload"] = payload
+            break
+    _log_ids(fm, kind, hearing, candidates=values, accepted=accepted)
+    if accepted is not None:
+        _cancel_lead_hold(fm)
+        return accepted
+    if tried == 0:
+        problem = _id_problem(values[0], kind) or "bad"
+        return await _format_problem(fm, kind, problem)
+    return await _reject(fm, key, _FIELD[kind], _again(kind))
+
+
+def _consume_hearing(fm: FlowManager, kind: str) -> dict[str, Any] | None:
+    raw = fm.state.get("id_hearing")
+    if not isinstance(raw, dict) or raw.get("kind") != kind:
+        return None
+    fm.state.pop("id_hearing", None)
+    return raw
+
+
+def _candidate_values(
+    fm: FlowManager,
+    args: FlowArgs,
+    key: str,
+    kind: str,
+    hearing: dict[str, Any] | None,
+) -> list[str]:
+    if hearing is None:
+        value = _transcript_or_argument(fm, args, key, kind)
+        return [value] if value else []
+    return [
+        item.value
+        for item in build_candidates(
+            kind=kind,
+            nova_text=str(hearing.get("nova_text") or ""),
+            nova_confidence=float(hearing.get("nova_confidence") or 0),
+            flux_text=str(hearing.get("flux_text") or ""),
+            flux_confidence=float(hearing.get("flux_confidence") or 0),
+            nova_late=bool(hearing.get("nova_late")),
+        )
+    ]
+
+
+def _piece(
+    fm: FlowManager,
+    args: FlowArgs,
+    key: str,
+    kind: str,
+    hearing: dict[str, Any] | None,
+) -> str:
+    if hearing is None:
+        return _transcript_or_argument(fm, args, key, kind)
+    nova = ""
+    if not hearing.get("nova_late"):
+        nova = normalize_spoken_id(str(hearing.get("nova_text") or ""), kind)
+    flux = normalize_spoken_id(str(hearing.get("flux_text") or ""), kind)
+    nova_confidence = float(hearing.get("nova_confidence") or 0)
+    flux_confidence = float(hearing.get("flux_confidence") or 0)
+    if nova and (not flux or nova_confidence >= flux_confidence):
+        return nova
+    return flux
+
+
+def _transcript_or_argument(fm: FlowManager, args: FlowArgs, key: str, kind: str) -> str:
+    """Transcript wins when this turn stored one. Lengths only, never the values."""
+    argued = normalize_spoken_id(_as_text(args.get(key)), kind)
+    if "last_transcript" not in fm.state:
+        return argued
+    raw = fm.state.get("last_transcript")
+    derived = normalize_spoken_id(raw if isinstance(raw, str) else "", kind)
+    if derived != argued:
+        call_sid = fm.state.get("call_sid")
+        logger.bind(call_sid=call_sid if isinstance(call_sid, str) else "").info(
+            "id_source=transcript transcript_len={} argument_len={}",
+            len(derived),
+            len(argued),
+        )
+    return derived
+
+
+def _absorb_lead(
+    fm: FlowManager,
+    piece: str,
+    hearing: dict[str, Any] | None,
+) -> list[str] | NodeResult | None:
+    expected = _settings(fm).lead_reference_length
+    buffer = _lead_buffer(fm)
+    previous = "".join(buffer.parts)
+    if previous:
+        piece = continuation_piece(previous, piece)
+        if hearing is not None:
+            nova = ""
+            if not hearing.get("nova_late"):
+                nova = normalize_spoken_id(str(hearing.get("nova_text") or ""), "lead")
+            flux = normalize_spoken_id(str(hearing.get("flux_text") or ""), "lead")
+            trimmed = [continuation_piece(previous, item) for item in (nova, flux)]
+            trimmed = [item for item in trimmed if item]
+            if trimmed:
+                piece = min(trimmed, key=len)
+    needs = lead_needs_hold(piece, minimum=MIN_ID_LENGTH["lead"], expected=expected)
+    if not buffer.parts and not needs:
+        return None
+    decision = buffer.add(
+        piece,
+        time.monotonic(),
+        expected=expected,
+        minimum=MIN_ID_LENGTH["lead"],
+        hold_s=LEAD_HOLD_S,
+    )
+    if decision.action == "hold":
+        _arm_lead_hold(fm)
+        return {"status": "holding"}, NO_RESPONSE
+    _cancel_lead_hold(fm)
+    return [decision.value] if decision.value else []
+
+
+def _lead_buffer(fm: FlowManager) -> LeadBuffer:
+    buffer = fm.state.get("lead_buffer")
+    if not isinstance(buffer, LeadBuffer):
+        buffer = LeadBuffer()
+        fm.state["lead_buffer"] = buffer
+    return buffer
+
+
+def _arm_lead_hold(fm: FlowManager) -> None:
+    _cancel_lead_hold(fm)
+    token = object()
+    fm.state["lead_hold_token"] = token
+
+    def fire() -> None:
+        fm.state["lead_hold_task"] = asyncio.create_task(expire_lead_hold(fm, token))
+
+    fm.state["lead_hold_handle"] = asyncio.get_running_loop().call_later(LEAD_HOLD_S, fire)
+
+
+def _cancel_lead_hold(fm: FlowManager) -> None:
+    handle = fm.state.get("lead_hold_handle")
+    if handle is not None:
+        handle.cancel()
+    task = fm.state.get("lead_hold_task")
+    if task is not None and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+    fm.state["lead_hold_handle"] = None
+    fm.state["lead_hold_token"] = None
+
+
+async def expire_lead_hold(fm: FlowManager, token: object) -> None:
+    """After 1.5 s, a short lead either asks the caller to go on or is a format miss."""
+    if fm.state.get("lead_hold_token") is not token or fm.state.get("ended"):
+        return
+    buffer = _lead_buffer(fm)
+    if not buffer.parts:
+        return
+    joined = "".join(buffer.parts)
+    expected = _settings(fm).lead_reference_length
+    if not lead_needs_hold(joined, minimum=MIN_ID_LENGTH["lead"], expected=expected):
+        return
+    if expected is not None and len(joined) < expected:
+        buffer.kept = True
+        await _speak(fm, GO_ON)
+        return
+    buffer.parts = []
+    buffer.kept = False
+    result = await _format_problem(fm, "lead", "short")
+    if isinstance(result, tuple) and result[0].get("status") == "ended":
+        await hang_up(fm, GENERIC_GOODBYE)
+        return
+    await _speak(fm, TOO_SHORT.format(field=FIELD_LEAD))
+
+
+def _log_ids(
+    fm: FlowManager,
+    kind: str,
+    hearing: dict[str, Any] | None,
+    *,
+    candidates: list[str],
+    accepted: str | None = None,
+) -> None:
+    stage = fm.state.get("capture_node")
+    if not isinstance(stage, str):
+        stage = _KIND_NODE[kind]
+    fields: dict[str, Any] = {
+        "candidates": candidates,
+        "accepted": accepted,
+    }
+    if hearing is not None:
+        fields.update(
+            nova_transcript=hearing.get("nova_text") or "",
+            flux_transcript=hearing.get("flux_text") or "",
+            nova_confidence=hearing.get("nova_confidence"),
+            flux_confidence=hearing.get("flux_confidence"),
+            nova_word_confidence=hearing.get("nova_word_confidence") or [],
+            flux_word_confidence=hearing.get("flux_word_confidence") or [],
+            nova_finalize_ms=hearing.get("nova_finalize_ms"),
+            nova_late=hearing.get("nova_late"),
+        )
+    log_rep_id_diagnostics(_settings(fm), stage=stage, **fields)
+
+
+async def _validate(fm: FlowManager, kind: str, value: str) -> Any:
+    client_id = fm.state.get("client_id")
+    agent_id = fm.state.get("agent_id")
+    if kind == "client":
+        return await _tpv(fm).validate_client(int(value))
+    if kind == "agent":
+        if not isinstance(client_id, int):
+            raise TPVUncertain("client id missing")
+        return await _tpv(fm).validate_agent(client_id, value)
+    if not isinstance(client_id, int) or not isinstance(agent_id, str):
+        raise TPVUncertain("lead context missing")
+    return await _tpv(fm).validate_lead(client_id, agent_id, value)
+
+
+def _is_valid(payload: object) -> bool:
+    if payload is True:
+        return True
+    return isinstance(payload, dict) and payload.get("isValid") is True
+
+
+_FIELD = {"client": FIELD_CLIENT, "agent": FIELD_AGENT, "lead": FIELD_LEAD}
+_KEY = {"client": "client_id", "agent": "agent_id", "lead": "lead_reference"}
+
+
+def _again(kind: str) -> Callable[[str], NodeConfig]:
+    return {"client": _client_node, "agent": _agent_node, "lead": _lead_node}[kind]
+
+
+async def _format_problem(fm: FlowManager, kind: str, problem: str) -> NodeResult:
+    label = _FIELD[kind]
+    phrase = {"empty": NOT_CAUGHT, "short": TOO_SHORT, "bad": NOT_HEARD}[problem]
+    return await _format_miss(fm, _KEY[kind], label, _again(kind), phrase.format(field=label))
+
+
+def _id_problem(value: str, kind: str) -> str | None:
+    if not value:
+        return "empty"
+    if len(value) < MIN_ID_LENGTH[kind]:
+        return "short"
+    if len(value) > MAX_ID_LENGTH[kind]:
+        return "bad"
+    if kind == "client":
+        return None if _CLIENT_PATTERN.match(value) else "bad"
+    return None if ID_PATTERN.match(value) else "bad"
+
+
+async def _reject(
+    fm: FlowManager,
+    field: str,
+    label: str,
+    again: Callable[[str], NodeConfig],
+) -> NodeResult:
+    count = _bump(fm, field)
+    await remember(fm, lambda state: state.attempts.update(dict(fm.state.get("attempts") or {})))
+    call_sid = fm.state.get("call_sid")
+    logger.bind(call_sid=call_sid if isinstance(call_sid, str) else "").info(
+        "rep id not found field={} attempt={}", field, count
+    )
+    limit = _settings(fm).rep_max_attempts
+    if count >= limit:
+        return await _end(fm, GENERIC_GOODBYE, flag="failed_gate")
+    return {"status": "invalid"}, again(NOT_FOUND.format(field=label))
+
+
+async def _format_miss(
+    fm: FlowManager,
+    field: str,
+    label: str,
+    again: Callable[[str], NodeConfig],
+    text: str | None = None,
+) -> NodeResult:
+    misses = fm.state.setdefault("format_misses", {})
+    count = int(misses.get(field, 0)) + 1
+    misses[field] = count
+    if count >= FORMAT_MISS_CAP:
+        return await _end(fm, GENERIC_GOODBYE, flag="rep_format_exhausted")
+    return {"status": "repeat"}, again(text or NOT_HEARD.format(field=label))
+
+
+async def _end(fm: FlowManager, text: str, *, flag: str) -> NodeResult:
+    async with _lock(fm):
+        if fm.state.get("ended"):
+            return {"status": "ended"}, NO_RESPONSE
+        fm.state["ended"] = True
+        fm.state["outcome"] = Outcome.INCOMPLETE.value
+    await cancel_handover(fm)
+    await cancel_hold(fm)
+    await finish_call(fm, flag)
+    return {"status": "ended"}, _end_node(text)
+
+
+async def _handler_failed(fm: FlowManager, exc: Exception) -> NodeResult:
+    _log(fm, "rep handler failed: {}", type(exc).__name__)
+    try:
+        return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
+    except Exception as inner:
+        _log(fm, "rep end failed: {}", type(inner).__name__)
+        return {"status": "ended"}, _end_node(UNCERTAIN_LINE)
+
+
+async def _with_filler(fm: FlowManager, awaitable: Awaitable[Any]) -> Any:
+    fm.state["checking"] = True
+    task = asyncio.create_task(_fillers(fm))
+    try:
+        return await awaitable
+    finally:
+        fm.state["checking"] = False
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def _fillers(fm: FlowManager) -> None:
+    elapsed = 0.0
+    for at, text in filler_schedule(_settings(fm).filler_after_ms):
+        await asyncio.sleep(at - elapsed)
+        elapsed = at
+        await _speak(fm, text)
+
+
+async def _speak(fm: FlowManager, text: str) -> None:
+    worker = fm.state.get("worker")
+    if worker is None:
+        return
+    try:
+        await worker.queue_frame(TTSSpeakFrame(text=text, append_to_context=False))
+    except Exception as exc:
+        _log(fm, "filler failed: {}", type(exc).__name__)
+
+
+async def _handover_wait(fm: FlowManager) -> None:
+    total = float(_settings(fm).customer_handover_wait_seconds)
+    half = total / 2
+    try:
+        if half > 0:
+            await asyncio.sleep(half)
+            if _handover_done(fm):
+                return
+            await _speak(fm, HANDOVER_STILL)
+            await asyncio.sleep(total - half)
+        else:
+            await asyncio.sleep(total)
+    except asyncio.CancelledError:
+        return
+    if _handover_done(fm):
+        return
+    async with _lock(fm):
+        if _handover_done(fm):
+            return
+        fm.state["ended"] = True
+        fm.state["outcome"] = Outcome.INCOMPLETE.value
+    fm.state["handover_wait"] = False
+    await finish_call(fm, "handover_timeout")
+    await hang_up(fm, GENERIC_GOODBYE)
+
+
+async def _hold_wait(fm: FlowManager) -> None:
+    try:
+        if not await _quiet_for(fm, HOLD_SILENCE_SECONDS):
+            return
+        await _speak(fm, HOLD_STILL)
+        idle = _settings(fm).idle_seconds
+        if not await _quiet_for(fm, idle):
+            return
+    except asyncio.CancelledError:
+        return
+    if fm.state.get("ended") or not fm.state.get("holding"):
+        return
+    async with _lock(fm):
+        if fm.state.get("ended"):
+            return
+        fm.state["ended"] = True
+        fm.state["outcome"] = Outcome.INCOMPLETE.value
+    fm.state["holding"] = False
+    await finish_call(fm, "idle_timeout")
+    await hang_up(fm, GENERIC_GOODBYE)
+
+
+async def _quiet_for(fm: FlowManager, seconds: float) -> bool:
+    """True when `seconds` passed with no caller speech and the hold is still on."""
+    speech = fm.state.get("speech")
+    take = getattr(speech, "take_caller_spoke", None)
+    remaining = seconds
+    while remaining > 0:
+        if not fm.state.get("holding") or fm.state.get("ended") or fm.state.get("closed"):
+            return False
+        step = min(0.05, remaining) if callable(take) else remaining
+        await asyncio.sleep(step)
+        remaining -= step
+        if callable(take) and take():
+            remaining = seconds
+    return (
+        bool(fm.state.get("holding")) and not fm.state.get("ended") and not fm.state.get("closed")
+    )
+
+
+def _handover_done(fm: FlowManager) -> bool:
+    return bool(fm.state.get("customer_ready") or fm.state.get("ended") or fm.state.get("closed"))
+
+
+def _capture_node(
+    name: str,
+    say: str,
+    task: str,
+    tool: FlowsFunctionSchema,
+    *,
+    repeat: str,
+    opening: bool = False,
+    patient: bool = True,
+    arm: bool = False,
+) -> NodeConfig:
+    pre: list[dict[str, Any]] = [
+        {"type": "tune_capture", "handler": tune_capture, "patient": patient},
+        {"type": "protect_reads", "handler": protect_reads, "protected": opening},
+        {"type": "remember_prompt", "handler": remember_prompt, "text": repeat, "node": name},
+    ]
+    if name in _ID_NODES:
+        pre.append({"type": "arm_nova", "handler": arm_nova, "node": name})
+    elif name == "handover":
+        pre.append({"type": "disarm_nova", "handler": disarm_nova})
+    pre.append({"type": "tts_say", "text": say})
+    if arm:
+        pre.append({"type": "arm_handover", "handler": arm_handover})
+    return NodeConfig(
+        name=name,
+        task_messages=[{"role": "developer", "content": task}],
+        functions=[tool, _clarify_tool(), _hold_tool(), _end_tool()],
+        pre_actions=pre,
+        respond_immediately=False,
+        context_strategy=ContextStrategyConfig(strategy=ContextStrategy.RESET),
+    )
+
+
+def _client_node(say: str) -> NodeConfig:
+    return _capture_node("client_id", say, CLIENT_TASK, _client_tool(), repeat=ASK_CLIENT)
+
+
+def _agent_node(say: str) -> NodeConfig:
+    return _capture_node("agent_id", say, AGENT_TASK, _agent_tool(), repeat=ASK_AGENT)
+
+
+def _lead_node(say: str) -> NodeConfig:
+    return _capture_node("lead_reference", say, LEAD_TASK, _lead_tool(), repeat=ASK_LEAD)
+
+
+def _handover_node() -> NodeConfig:
+    return _capture_node(
+        "handover",
+        HANDOVER_LINE,
+        HANDOVER_TASK,
+        _ready_tool(),
+        repeat=HANDOVER_LINE,
+        patient=False,
+        arm=True,
+    )
+
+
+async def remember_prompt(action: dict[str, Any], fm: FlowManager) -> None:
+    text = action.get("text")
+    if isinstance(text, str):
+        fm.state["pending_prompt"] = text
+    node = action.get("node")
+    if isinstance(node, str):
+        fm.state["capture_node"] = node
+
+
+def _end_node(text: str) -> NodeConfig:
+    return NodeConfig(
+        name="end",
+        task_messages=[],
+        functions=[],
+        pre_actions=[{"type": "end_conversation", "text": text}],
+        respond_immediately=False,
+    )
+
+
+def _client_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="submit_client_id",
+        description="Submit the Client ID the caller just said. Do not speak.",
+        properties={
+            "client_id": {"type": "string", "description": "Client ID digits the caller said."},
+        },
+        required=["client_id"],
+        handler=submit_client_id,
+    )
+
+
+def _agent_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="submit_agent_id",
+        description="Submit the Agent ID the caller just said. Do not speak.",
+        properties={
+            "agent_id": {"type": "string", "description": "Agent ID the caller said."},
+        },
+        required=["agent_id"],
+        handler=submit_agent_id,
+    )
+
+
+def _lead_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="submit_lead_reference",
+        description="Submit the Lead Reference the caller just said. Do not speak.",
+        properties={
+            "lead_reference": {
+                "type": "string",
+                "description": "Lead Reference the caller said.",
+            },
+        },
+        required=["lead_reference"],
+        handler=submit_lead_reference,
+    )
+
+
+def _ready_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="customer_ready",
+        description="The customer is now on the line. Call this instead of speaking.",
+        properties={},
+        required=[],
+        handler=customer_ready,
+    )
+
+
+def _clarify_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="clarify",
+        description=(
+            "The caller asked a side question. Do not speak. "
+            "Code will say one fixed fact and repeat the question."
+        ),
+        properties={},
+        required=[],
+        handler=clarify,
+    )
+
+
+def _hold_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="hold_on",
+        description="The caller needs a moment. Do not speak. Code will acknowledge the pause.",
+        properties={},
+        required=[],
+        handler=hold_on,
+    )
+
+
+def _end_tool() -> FlowsFunctionSchema:
+    return FlowsFunctionSchema(
+        name="end_call_request",
+        description="The caller wants to stop, speak to a person, or says this is the wrong call.",
+        properties={
+            "reason": {
+                "type": "string",
+                "enum": ["asked_for_human", "refuses_to_continue", "wrong_person", "other"],
+            }
+        },
+        required=["reason"],
+        handler=end_call_request,
+    )
+
+
+def _tpv(fm: FlowManager) -> Any:
+    tpv = fm.state.get("tpv")
+    if tpv is None:
+        raise TPVUncertain("tpv client missing")
+    return tpv
+
+
+def _settings(fm: FlowManager) -> Settings:
+    settings = fm.state.get("settings")
+    if not isinstance(settings, Settings):
+        raise TPVUncertain("call settings missing")
+    return settings
+
+
+def _lock(fm: FlowManager) -> asyncio.Lock:
+    lock = fm.state.get("end_lock")
+    if not isinstance(lock, asyncio.Lock):
+        lock = asyncio.Lock()
+        fm.state["end_lock"] = lock
+    return lock
+
+
+def _bump(fm: FlowManager, field: str) -> int:
+    attempts = fm.state.setdefault("attempts", {})
+    count = int(attempts.get(field, 0)) + 1
+    attempts[field] = count
+    return count
+
+
+def _as_text(value: object) -> str:
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _term_kind(tag: str, label: str) -> str | None:
+    text = f"{tag} {label}".lower()
+    if "email" in text or "e-mail" in text:
+        return "email"
+    if "name" in text:
+        return "name"
+    if "address" in text or "street" in text:
+        return "address"
+    return None
+
+
+def _add_term(terms: list[str], seen: set[str], value: str) -> None:
+    text = " ".join(value.split())
+    if len(text) < 2 or len(text) > 60:
+        return
+    key = text.casefold()
+    if key in seen:
+        return
+    seen.add(key)
+    terms.append(text)
+
+
+def _log(fm: FlowManager, message: str, *args: object) -> None:
+    call_sid = fm.state.get("call_sid")
+    if not isinstance(call_sid, str):
+        call_sid = ""
+    logger.bind(call_sid=call_sid).error(message, *args)

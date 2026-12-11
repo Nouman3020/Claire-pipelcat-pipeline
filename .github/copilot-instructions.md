@@ -53,3 +53,7 @@ Python 3.12, `uv`, FastAPI + uvicorn, Pipecat **1.18** (`pipecat-ai>=1.18,<1.19`
 3. Implement in small steps, running the checks after each.
 4. Finish with: what changed, test output, open doubts, and what you did NOT do.
 5. Do not touch files outside the phase's scope without asking.
+
+## Plans and approval
+- After presenting a plan, STOP. Do not create or edit any file until the user types GO in chat.
+- If an approval prompt returns no answer, treat it as NO and wait.

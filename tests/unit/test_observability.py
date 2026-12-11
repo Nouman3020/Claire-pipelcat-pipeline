@@ -45,6 +45,11 @@ def test_redact_leaves_ordinary_words() -> None:
     assert redact("No personal data in this sentence.") == "No personal data in this sentence."
 
 
+def test_redact_leaves_http_status_line() -> None:
+    line = 'HTTP Request: GET https://example.test "HTTP/1.1 200 OK"'
+    assert redact(line) == line
+
+
 def test_other_logger_email_and_phone_are_redacted(
     restore_logging: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -71,19 +76,50 @@ def test_json_when_level_set_and_not_a_tty(
     assert json.loads(line)["record"]["level"]["name"] == "INFO"
 
 
-def test_plain_text_on_a_tty(restore_logging: None, capsys: pytest.CaptureFixture[str]) -> None:
-    setup_logging(level="INFO", stderr_is_tty=True)
-    logger.info("user@example.com")
+def test_pretty_is_one_readable_line(
+    restore_logging: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_logging(level="INFO", log_format="pretty", stderr_is_tty=True)
+    logger.info("user@example.com\nsecond")
     text = capsys.readouterr().err
     assert not text.lstrip().startswith("{")
     assert "user@example.com" not in text
     assert REDACTED in text
+    assert text.count("\n") == 1
 
 
-def test_unset_level_is_not_json(restore_logging: None, capsys: pytest.CaptureFixture[str]) -> None:
-    setup_logging(level="", stderr_is_tty=False)
+def test_json_is_the_default_format(
+    restore_logging: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup_logging(level="INFO", stderr_is_tty=True)
     logger.info("plain")
-    assert not capsys.readouterr().err.lstrip().startswith("{")
+    assert capsys.readouterr().err.lstrip().startswith("{")
+
+
+def test_google_genai_logger_is_warning(restore_logging: None) -> None:
+    setup_logging(level="DEBUG", log_format="json", stderr_is_tty=False)
+    assert logging.getLogger("google_genai").level == logging.WARNING
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+
+def test_pretty_braces_and_simulated_turn_log_no_exception(
+    restore_logging: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from claire.observability import log_voice
+
+    setup_logging(level="DEBUG", log_format="pretty", stderr_is_tty=True)
+    logger.debug("Twilio start {'stream_id'}")
+    log_voice("CA1", "user_started")
+    log_voice("CA1", "transcript", chars=27)
+    log_voice("CA1", "user_turn_completed")
+    log_voice("CA1", "llm_run", node="lead_reference")
+    log_voice("CA1", "tool", name="submit_lead_reference")
+    text = capsys.readouterr().err
+    assert "Traceback" not in text
+    assert "End of logging error" not in text
+    assert "stream_id" in text
+    assert "llm_run" in text
 
 
 def test_log_turn_keeps_call_sid_and_redacts_string_metrics(

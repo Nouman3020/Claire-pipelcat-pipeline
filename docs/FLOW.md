@@ -12,15 +12,21 @@ Two stages on one call: **sales rep verification** (3 TPV checks), then **custom
 
 | Step | Claire says (code) | LLM job | Tool | Backend |
 | --- | --- | --- | --- | --- |
-| Opening | `OPENING_TEXT` + "May I have the Client ID, please?" (protected from barge-in) | | | |
-| Client ID | | read it back digit by digit, get a yes | `submit_client_id(client_id)` | normalise to int (`clean_id`); **validate-client** |
-| Agent ID | "Thank you. And the Agent ID?" | read back, confirm | `submit_agent_id(agent_id)` | uppercase, letters and digits; **validate-agent** |
-| Lead Reference | "Thank you. And the Lead Reference number?" | read back, confirm | `submit_lead_reference(lead_reference)` | **validate-lead**, then `load_lead()` preflight |
-| Handover | "Thank you, that's verified. Please hand the phone to the customer." | wait for a new speaker | `customer_ready()` | wait up to `CUSTOMER_HANDOVER_WAIT_SECONDS` |
+| Opening | `OPENING_TEXT` + "May I have the Client ID, please?" (protected from barge-in) | do not speak | | |
+| Client ID | next question only after a valid check | call `submit_client_id`; do not speak | `submit_client_id(client_id)` | transcript-normalized digits; **validate-client** |
+| Agent ID | "Got it. And the Agent ID?" (acknowledgement rotates) | call `submit_agent_id`; do not speak | `submit_agent_id(agent_id)` | letters and digits; **validate-agent** |
+| Lead Reference | "Perfect, thanks. And the Lead Reference number?" | call `submit_lead_reference`; do not speak | `submit_lead_reference(lead_reference)` | **validate-lead**, then `load_lead()` preflight |
+| Handover | "Perfect, that's all set. Please hand the phone to the customer. I'll wait." | wait; call `customer_ready`; do not speak | `customer_ready()` | wait up to `CUSTOMER_HANDOVER_WAIT_SECONDS` |
 
-- `isValid: false` -> "I couldn't find that {field}. Could you repeat it?"; at most `REP_MAX_ATTEMPTS` per field, then goodbye (outcome `failed_gate`).
+There is no read-back. Flux remains the only turn authority. While an ID node is speaking its prompt, the same 8 kHz linear16 caller audio is also sent to Deepgram Nova-3 (`numerals`, `smart_format`). On Flux end of turn, code sends Nova Finalize and waits at most 800 ms. Up to three distinct normalized candidates (Nova final, Flux final, and for Agent ID one first-character alternate such as 8↔A) are ordered by mean word confidence. TPV360 is the judge: validate in that order and stop at the first `isValid: true`. Never more than three TPV calls per caller turn, and one `REP_MAX_ATTEMPTS` increment per turn, not per candidate. The LLM must not speak in these nodes; code speaks the acknowledgement and the next question only after `isValid: true`.
+
+- `isValid: false` for every candidate -> "Sorry, I couldn't find that {field}. Could you say it again, a little slower?"; at most `REP_MAX_ATTEMPTS` per field, then goodbye (flag `failed_gate`).
+- Lead Reference only: if the value is shorter than `LEAD_REFERENCE_LENGTH` (when set) or below the 3-character minimum, hold 1.5 s and join the next piece. A short hold does not call TPV and does not count as an attempt. When the length is set and the pause expires still short, say "Go on." Client ID and Agent ID validate as soon as the turn ends.
+- Shorter than the field minimum -> "Sorry, I didn't get the full {field}. Could you say it again slowly?" and no TPV call.
+- No usable ID -> "Sorry, could you say the {field} again?" and no TPV call. A format miss does not count toward `REP_MAX_ATTEMPTS`; three format misses on one field end the call (flag `rep_format_exhausted`).
 - `TPVUncertain` -> "I'm having trouble reaching the verification system. Please call back shortly." and end. Never resend.
-- Slow TPV call: filler "One moment while I check that." after `FILLER_AFTER_MS` (700 ms); "Still checking, thank you for waiting." at 4 s.
+- Slow TPV call: filler "One moment." after `FILLER_AFTER_MS` (700 ms); "Still checking, thank you for waiting." at 4 s.
+- If an ID-node LLM run ends with no tool call, code submits the stored transcript itself so the caller is not left in silence.
 - Preflight failure -> "I'm unable to load this enrollment. Please contact support." and end (flag `script_preflight_failed`).
 - After a valid lead: set Deepgram keyterms from the enrollment values (names, street, city, email).
 

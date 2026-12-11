@@ -20,12 +20,12 @@ _PHONE = re.compile(
     r"(?<!\w)(?:\+\d{1,3}[\s.\-]?)?(?:\(\d{3}\)[\s.\-]?|\d{3}[\s.\-])\d{3}[\s.\-]?\d{4}(?!\w)"
     r"|(?<!\w)\+\d[\d\s().\-]{8,}\d(?!\w)"
 )
+# A street starts with a number that is not an HTTP version or status, then a word.
 _STREET = re.compile(
-    r"\b\d{1,6}\s+[A-Za-z0-9][A-Za-z0-9'.-]*(?:\s+[A-Za-z0-9][A-Za-z0-9'.-]*){0,5}\b"
+    r"(?<![\w./])(?<!HTTP/\d\.\d )(?<!HTTP/\d )"
+    r"\d{1,6}\s+[A-Za-z][A-Za-z0-9'.-]*(?:\s+[A-Za-z0-9][A-Za-z0-9'.-]*){0,5}\b"
 )
 _DIGITS = re.compile(r"\d{4,}")
-
-_TEXT_FORMAT = "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | {name} | {message}"
 
 
 def redact(text: str) -> str:
@@ -70,16 +70,31 @@ def _intercept_stdlib() -> None:
     root.setLevel(logging.NOTSET)
 
 
-def setup_logging(level: str | None = None, *, stderr_is_tty: bool | None = None) -> None:
-    """Install the redacting patcher. JSON lines when LOG_LEVEL is set and stderr is not a TTY."""
-    if level is None:
+def setup_logging(
+    level: str | None = None,
+    *,
+    log_format: str | None = None,
+    stderr_is_tty: bool | None = None,
+) -> None:
+    """Install the redacting sink. ``json`` is one JSON line; ``pretty`` is one readable line.
+
+    A call with no arguments loads both from settings. A call that passes either
+    argument does not read settings, so tests never open ``.env``.
+    """
+    if level is None and log_format is None:
         from claire.config import get_settings
 
-        level = get_settings().log_level
-    configured = bool(level and str(level).strip())
-    sink_level = str(level).strip().upper() if configured else "INFO"
+        settings = get_settings()
+        level = settings.log_level
+        log_format = settings.log_format
+    elif level is None:
+        level = "INFO"
+    elif log_format is None:
+        log_format = "json"
+    sink_level = str(level).strip().upper() if level and str(level).strip() else "INFO"
+    chosen = str(log_format or "json").strip().lower()
+    use_json = chosen != "pretty"
     is_tty = sys.stderr.isatty() if stderr_is_tty is None else stderr_is_tty
-    use_json = configured and not is_tty
 
     logger.remove()
     logger.configure(patcher=_redact_record)
@@ -92,9 +107,32 @@ def setup_logging(level: str | None = None, *, stderr_is_tty: bool | None = None
         "enqueue": False,
     }
     if not use_json:
-        sink_kwargs["format"] = _TEXT_FORMAT
+        sink_kwargs["format"] = _pretty_line
     logger.add(sys.stderr, **sink_kwargs)
     _intercept_stdlib()
+    _quiet_libraries()
+
+
+def _pretty_line(record: dict[str, Any]) -> str:
+    """One readable line. Newlines in the message would split an event across lines."""
+    # Loguru format_map's this string. A message like "{'stream_id'}" must not
+    # be treated as a format field. Escape only the message, not the time token.
+    message = str(record["message"]).replace("\n", " ").replace("{", "{{").replace("}", "}}")
+    time = record["time"]
+    level = record["level"].name
+    name = record["name"]
+    return f"{time:YYYY-MM-DD HH:mm:ss.SSS} | {level:<8} | {name} | {message}\n"
+
+
+def _quiet_libraries() -> None:
+    """Keep library loggers off request bodies and HTTP status lines.
+
+    google-genai logs request payloads at INFO. httpx logs
+    ``HTTP Request: ... "HTTP/1.1 200 OK"`` at INFO (`httpx/_client.py`);
+    httpcore logs the same exchange separately.
+    """
+    for name in ("google_genai", "google.genai", "httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
 
 def _safe_metric(value: object) -> object:
@@ -107,6 +145,37 @@ def _safe_metric(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return [_safe_metric(item) for item in value]
     return redact(str(value))
+
+
+_REP_ID_STAGES = frozenset({"opening", "client_id", "agent_id", "lead_reference"})
+
+
+def log_rep_id_diagnostics(settings: Any, *, stage: str, **fields: object) -> None:
+    """Dev-only ID transcripts. Off unless the flag and DEBUG are both set.
+
+    Bound as structured extra so the message redactor does not hide the digits
+    the developer asked to see. Never called for the customer stage.
+    """
+    if not getattr(settings, "debug_log_rep_ids", False):
+        return
+    if str(getattr(settings, "log_level", "")).upper() != "DEBUG":
+        return
+    if stage not in _REP_ID_STAGES:
+        return
+    call_sid = getattr(settings, "call_sid", "")
+    logger.bind(call_sid=call_sid if isinstance(call_sid, str) else "", rep_id=fields).debug(
+        "rep_id_diagnostics"
+    )
+
+
+def log_voice(call_sid: str, event: str, **fields: object) -> None:
+    """DEBUG voice diagnostic. Callers must not pass words, IDs, or response bodies."""
+    safe = _safe_metric(fields)
+    pairs = safe.items() if isinstance(safe, dict) else ()
+    detail = " ".join(f"{key}={value}" for key, value in pairs)
+    logger.bind(call_sid=call_sid, event=event, voice=safe).debug(
+        event if not detail else f"{event} {detail}"
+    )
 
 
 def log_turn(call_sid: str, stage: str, metrics: dict[str, Any]) -> None:

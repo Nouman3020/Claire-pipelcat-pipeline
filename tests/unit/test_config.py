@@ -69,6 +69,9 @@ def test_defaults_match_env_example(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.data_retention_days == 30
     assert settings.record_transcripts is False
     assert settings.log_level == "INFO"
+    assert settings.log_format == "json"
+    assert settings.lead_reference_length is None
+    assert settings.debug_log_rep_ids is False
     assert settings.twilio_auth_token.get_secret_value() == ""
 
 
@@ -111,6 +114,17 @@ def test_env_overrides_json_policy_and_helpers(monkeypatch: pytest.MonkeyPatch) 
         address_required=("street", "state", "zip"),
         introduction="Please confirm your details.",
     )
+
+
+def test_lead_length_empty_is_unknown_and_id_debug_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unknown = _settings(monkeypatch, LEAD_REFERENCE_LENGTH="", DEBUG_LOG_REP_IDS="false")
+    assert unknown.lead_reference_length is None
+    assert unknown.debug_log_rep_ids is False
+    known = _settings(monkeypatch, LEAD_REFERENCE_LENGTH="13", DEBUG_LOG_REP_IDS="true")
+    assert known.lead_reference_length == 13
+    assert known.debug_log_rep_ids is True
 
 
 def test_public_host_strips_scheme_and_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -104,6 +104,30 @@ def _log_level(value: object) -> str:
     raise ValueError("LOG_LEVEL must be a loguru level name")
 
 
+def _optional_length(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        value = cleaned
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError("LEAD_REFERENCE_LENGTH must be empty or a positive integer")
+    number = int(value)
+    if number < 1:
+        raise ValueError("LEAD_REFERENCE_LENGTH must be empty or a positive integer")
+    return number
+
+
+def _log_format(value: object) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if cleaned in {"json", "pretty"}:
+            return cleaned
+    raise ValueError("LOG_FORMAT must be json or pretty")
+
+
 class Settings(BaseSettings):
     """Every key in `.env.example`. Construct with `_env_file=None` in tests."""
 
@@ -161,6 +185,10 @@ class Settings(BaseSettings):
     data_retention_days: int = Field(default=30, ge=1)
     record_transcripts: bool = False
     log_level: Annotated[str, BeforeValidator(_log_level)] = "INFO"
+    log_format: Annotated[Literal["json", "pretty"], BeforeValidator(_log_format)] = "json"
+    # Empty means the Lead Reference length is unknown. Never guess it.
+    lead_reference_length: Annotated[int | None, BeforeValidator(_optional_length)] = None
+    debug_log_rep_ids: bool = False
 
     def __init__(self, **data: Any) -> None:
         try:

@@ -18,8 +18,6 @@ from pydantic import SecretStr
 from twilio.request_validator import RequestValidator
 
 from claire.config import Settings
-from claire.domain.models import Outcome
-from claire.script.finalize import FinalStatus
 from claire.server.main import create_app
 from claire.server.state import ServerState
 from claire.server.twilio import APOLOGY
@@ -219,7 +217,10 @@ def test_health_and_draining_apology(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         assert client.portal.call(server.deps.calls.get, "CA1") is None
 
 
-def test_disconnect_waits_until_ended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_status_sends_nothing_when_media_closes_during_the_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("claire.server.main.DISCONNECT_WAIT_SECONDS", 1.0)
     params = {"CallSid": "CA1", "AccountSid": _ACCOUNT, "CallStatus": "completed"}
     with respx.mock(assert_all_called=False) as mock:
         route = mock.post("https://tpv.example/api/ai-agent/save-call-event").mock(
@@ -232,27 +233,53 @@ def test_disconnect_waits_until_ended(monkeypatch: pytest.MonkeyPatch, tmp_path:
                 client, "/twilio/status", _STATUS, params, signature=_sign(_STATUS, params)
             )
             assert early.status_code == 204
-            time.sleep(0.2)
-            assert route.call_count == 0
-            client.portal.call(
-                server.deps.calls.end,
-                "CA1",
-                Outcome.INCOMPLETE,
-                FinalStatus.SKIPPED,
-                281,
-            )
+            from claire.runtime.close import close_call
+
+            async def media_close() -> None:
+                await close_call(
+                    server.deps.calls,
+                    call_sid="CA1",
+                    data_dir=tmp_path,
+                    tpv=server.deps.tpv.for_call("CA1"),
+                    flag="caller_hangup",
+                )
+
+            client.portal.call(media_close)
             _wait(lambda: route.call_count == 1)
-            body = route.calls[0].request.read()
-            assert b"eventType" in body
-            assert b"disconnected" in body
-            assert b"dispositionId" in body
-            assert b"281" in body
+            time.sleep(0.3)
+            assert route.call_count == 1
             again = _post(
                 client, "/twilio/status", _STATUS, params, signature=_sign(_STATUS, params)
             )
             assert again.status_code == 204
             time.sleep(0.2)
             assert route.call_count == 1
+
+
+def test_status_closes_only_if_still_open_after_the_wait(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("claire.server.main.DISCONNECT_WAIT_SECONDS", 0.05)
+    params = {"CallSid": "CA1", "AccountSid": _ACCOUNT, "CallStatus": "completed"}
+    with respx.mock(assert_all_called=False) as mock:
+        route = mock.post("https://tpv.example/api/ai-agent/save-call-event").mock(
+            return_value=httpx.Response(200, json={"success": True})
+        )
+        with _started(monkeypatch, tmp_path) as (client, server):
+            assert client.portal is not None
+            client.portal.call(server.deps.calls.create, "CA1")
+            posted = _post(
+                client, "/twilio/status", _STATUS, params, signature=_sign(_STATUS, params)
+            )
+            assert posted.status_code == 204
+            _wait(lambda: route.call_count == 1)
+            body = route.calls[0].request.read()
+            assert b"disconnected" in body
+            assert b"dispositionId" not in body
+            state = client.portal.call(server.deps.calls.get, "CA1")
+            assert state.stage is Stage.ENDED
+            assert "status_backup" in state.flags
+            assert len(list(tmp_path.rglob("CA1.json"))) == 1
 
 
 def test_prune_runs_at_startup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
