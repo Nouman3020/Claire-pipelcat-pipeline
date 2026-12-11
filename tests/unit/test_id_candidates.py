@@ -57,6 +57,14 @@ def test_a_short_zero_run_tries_plus_one_before_minus_one() -> None:
     ]
 
 
+def test_a_value_that_is_also_a_base_keeps_the_base_label() -> None:
+    attempts = ordered_attempts("lead", ["101000000222", "1010000000222"])
+
+    by_value = {item.value: item.variant for item in attempts}
+    assert by_value["1010000000222"] == "none"
+    assert by_value["101000000222"] == "none"
+
+
 def test_low_confidence_eight_swaps_to_a_before_other_letters() -> None:
     attempts = ordered_attempts(
         "agent",

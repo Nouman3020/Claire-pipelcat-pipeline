@@ -760,7 +760,8 @@ async def _begin_unknown_lead(
     chunks = fm.state.setdefault("lead_chunks", [])
     chunks.append({"nova": nova, "flux": flux, "nova_c": nova_c, "flux_c": flux_c})
     _arm_lead_hold(fm, LEAD_CONTINUATION_S)
-    _log_ids(fm, "lead", hearing, candidates=[piece])
+    logged = [value for value in (nova, flux) if value]
+    _log_ids(fm, "lead", hearing, candidates=list(dict.fromkeys(logged)))
     return {"status": "holding"}, NO_RESPONSE
 
 
@@ -789,9 +790,9 @@ def _recognizer_pair(
         if previous:
             value = continuation_piece(previous, value)
         return value, "", 1.0, 0.0
-    nova = ""
-    if not hearing.get("nova_late"):
-        nova = normalize_spoken_id(str(hearing.get("nova_text") or ""), "lead")
+    # nova_late means the flush tail missed the wait. Text already in the hearing
+    # arrived in time and must stay a base, or a late flush hides the right ID.
+    nova = normalize_spoken_id(str(hearing.get("nova_text") or ""), "lead")
     flux = normalize_spoken_id(str(hearing.get("flux_text") or ""), "lead")
     if previous:
         nova = continuation_piece(previous, nova)
@@ -805,19 +806,28 @@ def _recognizer_pair(
 
 
 def _chunk_values(chunks: list[dict[str, Any]]) -> list[str]:
+    """Best-piece join, then each recognizer's own join. Never Flux parts only."""
     if not chunks:
         return []
-    parts = [_best_piece(chunk) for chunk in chunks]
-    primary = "".join(parts)
-    values = [primary] if primary else []
-    last = chunks[-1]
-    best = parts[-1]
-    other = last["flux"] if best == last["nova"] else last["nova"]
-    if other and other != best:
-        alternate = "".join([*parts[:-1], other])
-        if alternate and alternate not in values:
-            values.append(alternate)
+    values: list[str] = []
+
+    def add(value: str) -> None:
+        if value and value not in values:
+            values.append(value)
+
+    add("".join(_best_piece(chunk) for chunk in chunks))
+    for side in ("nova", "flux"):
+        add(_side_join(chunks, side))
     return values
+
+
+def _side_join(chunks: list[dict[str, Any]], side: str) -> str:
+    other = "flux" if side == "nova" else "nova"
+    parts: list[str] = []
+    for chunk in chunks:
+        piece = str(chunk.get(side) or "") or str(chunk.get(other) or "")
+        parts.append(piece)
+    return "".join(parts)
 
 
 def _joined_best(chunks: object) -> str:

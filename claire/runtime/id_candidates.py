@@ -169,6 +169,8 @@ def ordered_attempts(
     A confident short digit run still gets run variants. Letter swaps are skipped
     when every aligned score is at least 0.9 and the two recognizers agree.
     A single mean, with no per-character scores, does not open every character.
+    A value that is also a base is labeled ``none``, even when a run or letter
+    variant of another base produces the same string.
     """
     blocked = rejected or set()
     allowed = keep or (lambda _value: True)
@@ -176,11 +178,20 @@ def ordered_attempts(
     nova_scores = nova_confidence or []
     chosen: list[IdAttempt] = []
     seen: set[str] = set()
+    base_values = {value for value in bases if value}
 
     def add(value: str, variant: str) -> None:
-        if len(chosen) >= limit or not value or value in seen or value in blocked:
+        if not value or value in blocked or not allowed(value):
             return
-        if not allowed(value):
+        if value in base_values:
+            variant = "none"
+        if value in seen:
+            if variant == "none":
+                for index, item in enumerate(chosen):
+                    if item.value == value and item.variant != "none":
+                        chosen[index] = IdAttempt(value, "none")
+            return
+        if len(chosen) >= limit:
             return
         seen.add(value)
         chosen.append(IdAttempt(value, variant))

@@ -919,6 +919,76 @@ async def test_retry_join_keeps_recognizer_variants_inside_three_calls() -> None
     ]
 
 
+@pytest.mark.asyncio
+async def test_nova_final_is_a_lead_base_when_flux_is_wrong_and_has_no_digit_run(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Nova correct, Flux wrong, no repeated digits. A late flush must not drop Nova."""
+    from loguru import logger
+
+    from claire.observability import setup_logging
+
+    setup_logging(level="DEBUG", log_format="pretty", stderr_is_tty=False)
+    nova = "45123"
+    flux = "67890"
+    tpv = ValueTPV(
+        {
+            ("lead", nova): _lead_body(),
+            ("lead", flux): {"isValid": False},
+        }
+    )
+    hearing = _hearing("lead", nova, flux, nova_confidence=0.4, flux_confidence=0.95)
+    hearing["nova_late"] = True
+    hearing["nova_final_present"] = True
+    fm = _flow(
+        tpv,
+        _settings(debug_log_rep_ids=True, log_level="DEBUG"),
+        client_id=161,
+        agent_id="AB1",
+        id_hearing=hearing,
+    )
+    try:
+        await submit_lead_reference({"lead_reference": "x"}, fm)
+        result, node = await _release_lead(fm)
+    finally:
+        logger.remove()
+    assert result == {"status": "ok"}
+    assert node["name"] == "handover"
+    assert fm.state["lead_reference"] == nova
+    assert ("lead", 161, "AB1", nova) in tpv.calls
+    assert ("lead", 161, "AB1", flux) in tpv.calls
+    logged = capsys.readouterr().err
+    assert "rep id accepted" in logged
+    assert "variant=none" in logged
+    assert "variant=run_plus" not in logged
+    assert nova in logged
+    assert flux in logged
+
+
+@pytest.mark.asyncio
+async def test_joined_lead_keeps_both_recognizers_not_only_the_best_piece() -> None:
+    nova = "45123"
+    flux = "46123"
+    tpv = ValueTPV(
+        {
+            ("lead", nova): _lead_body(),
+            ("lead", flux): {"isValid": False},
+        }
+    )
+    fm = _flow(tpv, client_id=161, agent_id="AB1")
+    fm.state["id_hearing"] = _hearing("lead", "45", "46", nova_confidence=0.2, flux_confidence=0.9)
+    await submit_lead_reference({"lead_reference": "x"}, fm)
+    fm.state["id_hearing"] = _hearing(
+        "lead", "123", "123", nova_confidence=0.9, flux_confidence=0.2
+    )
+    await submit_lead_reference({"lead_reference": "x"}, fm)
+    result, _node = await _release_lead(fm)
+    assert result == {"status": "ok"}
+    assert fm.state["lead_reference"] == nova
+    assert ("lead", 161, "AB1", nova) in tpv.calls
+    assert ("lead", 161, "AB1", flux) in tpv.calls
+
+
 def _words(*pairs: tuple[str, float]) -> list[dict[str, float | str]]:
     return [{"word": word, "confidence": score} for word, score in pairs]
 
