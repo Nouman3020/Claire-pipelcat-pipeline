@@ -33,7 +33,7 @@ def value(**fields) -> Turn:
 
 @pytest.fixture
 def engine(raw_lead):
-    return CustomerEngine(load_lead(raw_lead))
+    return CustomerEngine(load_lead(raw_lead), EngineSettings(vary_acknowledgements=False))
 
 
 def to_email(engine):
@@ -230,7 +230,7 @@ def test_saying_the_record_value_counts_as_yes(engine):
 
 def test_editable_stop_requires_capture_and_refusal_declines(raw_lead):
     raw_lead["questions"][3]["continue_on_negative_answer"] = 0
-    eng = CustomerEngine(load_lead(raw_lead))
+    eng = CustomerEngine(load_lead(raw_lead), EngineSettings(vary_acknowledgements=False))
     to_email(eng)
     step = eng.handle(NO)
     assert step.say == P.ASK_CORRECT.format(label="email")
