@@ -173,6 +173,7 @@ class CustomerEngine:
             raise RuntimeError("waiting for on_edit_result()")
         self._new_flags = []
         q = self.current_question
+        turn = self._pick_reading(q, turn)
         self._turns += 1
         if self._turns > self.s.max_turns_per_question:
             self._flag(f"turn_limit:{q.key}")
@@ -201,6 +202,61 @@ class CustomerEngine:
         loader.apply_edits(self.script, q.lead_id, field.field_id, self._changes)
         self._flag(f"edited:{q.key}")
         return self._positive(q, prefix=P.UPDATED)
+
+    # ------------------------------------------------------------ readings
+    def _pick_reading(self, q: Question, t: Turn) -> Turn:
+        """Several recognizers may hear the same answer differently. Use the first reading
+        (primary, then alternates) that matches the record; otherwise keep the primary."""
+        if not t.alternates or t.intent != Intent.VALUE:
+            return t
+        readings = [t.fields, *t.alternates]
+        for i, fields in enumerate(readings):
+            if self._reading_matches(q, t.model_copy(update={"fields": fields})):
+                if i:
+                    self._flag(f"alternate_reading:{q.key}")
+                    return t.model_copy(update={"fields": dict(fields)})
+                return t
+        return t
+
+    def _reading_matches(self, q: Question, t: Turn) -> bool:
+        kind = q.identity
+        if self._phase == Phase.SPELL:
+            spelled = t.fields.get("spelled") or t.fields.get(kind.value if kind else "") or ""
+            if not spelled.strip():
+                return False
+            if kind == IdentityKind.EMAIL:
+                return normalize_email(spelled) == normalize_email(self._spell_target)
+            return match_spelled(self._spell_target, spelled)
+        if self._phase == Phase.ADDRESS or (
+            self._phase == Phase.ASK and kind == IdentityKind.ADDRESS
+        ):
+            if not any(t.fields.get(p) for p in PARTS):
+                return False
+            slots = AddressSlots(heard=self._slots.heard.model_copy())
+            slots.merge(t.fields)
+            check = check_address(self._record_address(q), slots.heard, self.s.address_required)
+            return check.status == AddressStatus.MATCH
+        if self._phase != Phase.ASK:
+            return False
+        if q.qtype == QuestionType.YES_NO:
+            cand = self._candidate_from(q, t) if q.is_editable else None
+            return bool(cand) and self._same_as_record(q, cand)
+        if kind is None:
+            return False
+        heard = (t.fields.get(kind.value) or "").strip()
+        if not heard:
+            return False
+        if kind == IdentityKind.NAME:
+            res = match_name(self._record_name(q), heard, self.s.name_threshold)
+            return res.verdict == NameVerdict.MATCH
+        record = self._record_tag(q).value
+        checks = {
+            IdentityKind.EMAIL: match_email,
+            IdentityKind.PHONE: match_phone,
+            IdentityKind.DOB: match_dob,
+            IdentityKind.ACCOUNT_NUMBER: match_account,
+        }
+        return bool(checks[kind](record, heard))
 
     # ------------------------------------------------------------ phases
     def _on_ask(self, q: Question, t: Turn) -> Step:

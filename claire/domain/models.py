@@ -110,12 +110,16 @@ class Turn(BaseModel):
     fields: structured parts for identity answers, any subset of:
       name, street, unit, city, county, state, zip, phone, email, dob, account_number, spelled
     value: a single free value (a corrected email, an answer to a free question)
+    alternates: other readings of the same answer (e.g. the second recognizer's transcript,
+      normalised into the same field names). The engine uses the first reading, primary
+      first, that matches the record; if none matches it continues with the primary.
     """
 
     intent: Intent
     value: str | None = None
     fields: dict[str, str] = Field(default_factory=dict)
     quote: str = ""
+    alternates: list[dict[str, str]] = Field(default_factory=list)
 
 
 class Expect(StrEnum):
