@@ -18,3 +18,4 @@
 | 14 | Nicknames (Chris / Christopher, Kate / Katherine): we ask to spell. Accept known nicknames? | Compliance | none | spell |
 | 15 | Is Agent ID case-sensitive? Test the capture with `--agent A1309` | You | none | sent as given, uppercase in read-back |
 | 16 | Transcripts: should we keep call transcripts, where, and for how long? Default: off | Compliance | none | off |
+| 17 | Can validate-client return the client's agent list, so Claire can match spoken Agent IDs against known IDs? No fixed ID formats. | TPV360 | none | confidence-guided swaps; no fixed format |

@@ -108,12 +108,16 @@ class NovaCapture(DeepgramSTTService):
         if not text and not from_finalize:
             return
         scores: list[float] = []
+        rows: list[dict[str, float | str]] = []
         for word in alternative.words or []:
             confidence = getattr(word, "confidence", None)
+            spoken = getattr(word, "word", "") or ""
             if isinstance(confidence, (int, float)):
                 scores.append(float(confidence))
+                if spoken:
+                    rows.append({"word": str(spoken), "confidence": float(confidence)})
         mean = sum(scores) / len(scores) if scores else 0.0
-        await self._on_final(text, mean, scores, from_finalize)
+        await self._on_final(text, mean, scores, from_finalize, rows)
 
 
 def build_nova_service(api_key: str) -> NovaCapture:
@@ -165,6 +169,7 @@ class NovaIdSession:
         self.node = ""
         self._event = asyncio.Event()
         self._parts: list[tuple[str, float, list[float]]] = []
+        self._word_rows: list[list[dict[str, float | str]]] = []
         self._awaiting = False
         self._sealed = False
         transport.on_final(self._on_final)
@@ -175,6 +180,7 @@ class NovaIdSession:
         confidence: float = 0.0,
         words: list[float] | None = None,
         from_finalize: bool = False,
+        rows: list[dict[str, float | str]] | None = None,
     ) -> None:
         """Keep every is_final. A from_finalize message only flushes the tail."""
         if self._sealed and not self._awaiting:
@@ -187,6 +193,7 @@ class NovaIdSession:
             duplicate = spoken == joined or (self._parts and self._parts[-1][0] == spoken)
             if not duplicate:
                 self._parts.append((spoken, float(confidence), list(words or [])))
+                self._word_rows.append(list(rows or []))
         if self._awaiting and (from_finalize or bool(spoken)):
             self._event.set()
 
@@ -218,6 +225,7 @@ class NovaIdSession:
         self._awaiting = False
         self._sealed = False
         self._parts = []
+        self._word_rows = []
         try:
             await self._transport.close()
         except Exception as exc:
@@ -229,6 +237,7 @@ class NovaIdSession:
         if self._sealed:
             self._sealed = False
             self._parts = []
+            self._word_rows = []
         await self._transport.send_audio(audio, sample_rate)
 
     async def finalize(self, kind: str) -> dict[str, Any]:
@@ -249,7 +258,9 @@ class NovaIdSession:
         if late:
             elapsed_ms = max(elapsed_ms, int(NOVA_FINALIZE_TIMEOUT_S * 1000))
         text, confidence, words = _join_parts(self._parts)
+        word_rows = [row for group in self._word_rows for row in group]
         self._parts = []
+        self._word_rows = []
         self._sealed = True
         present = bool(text)
         logger.bind(call_sid=self.call_sid).info(
@@ -263,6 +274,7 @@ class NovaIdSession:
             "nova_text": text,
             "nova_confidence": confidence,
             "nova_word_confidence": words,
+            "nova_words": word_rows,
             "nova_late": late,
             "nova_final_present": present,
             "nova_finalize_ms": elapsed_ms,
@@ -328,24 +340,49 @@ class NovaFinalizeGate(FrameProcessor):
                 hearing = await self._session.finalize(kind)
                 hearing["flux_text"] = frame.text or ""
                 hearing["flux_confidence"] = _mean_confidence(getattr(frame, "result", None))
-                hearing["flux_word_confidence"] = _word_confidence(getattr(frame, "result", None))
+                result = getattr(frame, "result", None)
+                hearing["flux_word_confidence"] = _word_confidence(result)
+                hearing["flux_words"] = _word_rows(result)
                 if flow is not None and hasattr(flow, "state"):
                     flow.state["id_hearing"] = hearing
         await self.push_frame(frame, direction)
 
 
 def _word_confidence(result: object) -> list[float]:
-    words = result.get("words") if isinstance(result, dict) else None
-    if not isinstance(words, list):
+    return [float(row["confidence"]) for row in _word_rows(result)]
+
+
+def _word_rows(result: object) -> list[dict[str, float | str]]:
+    rows: list[dict[str, float | str]] = []
+    for word in _raw_words(result):
+        if isinstance(word, dict):
+            text = word.get("word") or word.get("punctuated_word") or ""
+            confidence = word.get("confidence")
+        else:
+            text = getattr(word, "word", "") or ""
+            confidence = getattr(word, "confidence", None)
+        if text and isinstance(confidence, (int, float)):
+            rows.append({"word": str(text), "confidence": float(confidence)})
+    return rows
+
+
+def _raw_words(result: object) -> list[object]:
+    if not isinstance(result, dict):
         return []
-    scores: list[float] = []
-    for word in words:
-        if not isinstance(word, dict):
-            continue
-        confidence = word.get("confidence")
-        if isinstance(confidence, (int, float)):
-            scores.append(float(confidence))
-    return scores
+    words = result.get("words")
+    if isinstance(words, list):
+        return words
+    channel = result.get("channel")
+    if not isinstance(channel, dict):
+        return []
+    alternatives = channel.get("alternatives")
+    if not isinstance(alternatives, list) or not alternatives:
+        return []
+    first = alternatives[0]
+    if not isinstance(first, dict):
+        return []
+    nested = first.get("words")
+    return nested if isinstance(nested, list) else []
 
 
 def _mean_confidence(result: object) -> float:

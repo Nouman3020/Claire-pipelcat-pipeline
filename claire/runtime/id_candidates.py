@@ -1,14 +1,32 @@
-"""Up to three ID candidates. TPV360 is the judge; this module only ranks them."""
+"""Up to three ID attempts. TPV360 is the judge; this module only ranks them.
+
+Confusion sets are ordered so the first swap is stable. A character may move
+only within a set it belongs to, so ``8`` may become ``A`` (first) or ``H``.
+``D`` becomes ``B`` first. Sets: {B,C,D,E,G,P,T,V,Z}, {M,N}, {F,S,X},
+{A,J,K,8}, {I,Y,1}, {O,0}, {U,Q,2}, {H,8}.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from claire.runtime.ids import normalize_spoken_id
 
-# First character only. Agent IDs are the field where 8/A and 0/O are confused.
-_SWAPS = {"8": "A", "A": "8", "0": "O", "O": "0", "1": "I", "I": "1", "5": "S", "S": "5"}
-_SOURCE_RANK = {"nova": 0, "flux": 1, "alternate": 2}
+# Documented order. The first other member is the first swap tried.
+CONFUSION_SETS: tuple[tuple[str, ...], ...] = (
+    ("B", "C", "D", "E", "G", "P", "T", "V", "Z"),
+    ("M", "N"),
+    ("F", "S", "X"),
+    ("A", "J", "K", "8"),
+    ("I", "Y", "1"),
+    ("O", "0"),
+    ("U", "Q", "2"),
+    ("H", "8"),
+)
+_SOURCE_RANK = {"nova": 0, "flux": 1}
+_LOW_CONFIDENCE = 0.6
+_RUN_MIN = 3
 
 
 @dataclass(frozen=True)
@@ -16,6 +34,14 @@ class IdCandidate:
     value: str
     confidence: float
     source: str
+
+
+@dataclass(frozen=True)
+class IdAttempt:
+    """One TPV check. ``variant`` is none, run_plus, run_minus, or letter_swap."""
+
+    value: str
+    variant: str
 
 
 @dataclass(frozen=True)
@@ -106,7 +132,7 @@ def build_candidates(
     flux_confidence: float,
     nova_late: bool = False,
 ) -> list[IdCandidate]:
-    """Distinct values, highest mean confidence first. At most one letter alternate."""
+    """Distinct recognizer values, highest mean confidence first. No swaps here."""
     found: dict[str, IdCandidate] = {}
     incoming = []
     if not nova_late:
@@ -123,11 +149,61 @@ def build_candidates(
         found.values(),
         key=lambda item: (-item.confidence, _SOURCE_RANK[item.source]),
     )
-    if kind == "agent" and ranked:
-        alternate = _alternate(ranked[0].value)
-        if alternate and alternate not in found:
-            ranked.append(IdCandidate(alternate, ranked[0].confidence, "alternate"))
     return ranked[:3]
+
+
+def ordered_attempts(
+    kind: str,
+    bases: list[str],
+    *,
+    flux: str = "",
+    nova: str = "",
+    flux_confidence: list[float] | None = None,
+    nova_confidence: list[float] | None = None,
+    rejected: set[str] | None = None,
+    keep: Callable[[str], bool] | None = None,
+    limit: int = 3,
+) -> list[IdAttempt]:
+    """Bases, then run +1/-1, then letter swaps. At most ``limit``, never a rejected value.
+
+    A confident short digit run still gets run variants. Letter swaps are skipped
+    when every aligned score is at least 0.9 and the two recognizers agree.
+    A single mean, with no per-character scores, does not open every character.
+    """
+    blocked = rejected or set()
+    allowed = keep or (lambda _value: True)
+    flux_scores = flux_confidence or []
+    nova_scores = nova_confidence or []
+    chosen: list[IdAttempt] = []
+    seen: set[str] = set()
+
+    def add(value: str, variant: str) -> None:
+        if len(chosen) >= limit or not value or value in seen or value in blocked:
+            return
+        if not allowed(value):
+            return
+        seen.add(value)
+        chosen.append(IdAttempt(value, variant))
+
+    distinct = [value for value in bases if value]
+    for value in distinct:
+        add(value, "none")
+    for value in distinct:
+        add(_run_variant(value, 1), "run_plus")
+        add(_run_variant(value, -1), "run_minus")
+    if len(chosen) < limit:
+        for _score, _pos, _base, _target, swapped in _letter_swaps(
+            kind,
+            distinct,
+            flux,
+            nova,
+            flux_scores,
+            nova_scores,
+        ):
+            add(swapped, "letter_swap")
+            if len(chosen) >= limit:
+                break
+    return chosen
 
 
 def _beats(confidence: float, source: str, current: IdCandidate) -> bool:
@@ -137,10 +213,103 @@ def _beats(confidence: float, source: str, current: IdCandidate) -> bool:
     )
 
 
-def _alternate(value: str) -> str:
-    if not value:
+def _run_variant(value: str, delta: int) -> str:
+    found = _longest_run(value)
+    if found is None:
         return ""
-    swapped = _SWAPS.get(value[0])
-    if swapped is None:
+    start, length = found
+    new_length = length + delta
+    if new_length < 1:
         return ""
-    return swapped + value[1:]
+    digit = value[start]
+    return value[:start] + digit * new_length + value[start + length :]
+
+
+def _longest_run(value: str) -> tuple[int, int] | None:
+    """Start and length of the longest digit run of at least 3. Rightmost wins a tie."""
+    best: tuple[int, int] | None = None
+    index = 0
+    while index < len(value):
+        if not value[index].isdigit():
+            index += 1
+            continue
+        end = index + 1
+        while end < len(value) and value[end] == value[index]:
+            end += 1
+        length = end - index
+        if length >= _RUN_MIN and (best is None or length >= best[1]):
+            best = (index, length)
+        index = end
+    return best
+
+
+def _letter_swaps(
+    kind: str,
+    bases: list[str],
+    flux: str,
+    nova: str,
+    flux_scores: list[float],
+    nova_scores: list[float],
+) -> list[tuple[float, int, int, int, str]]:
+    ranked: list[tuple[float, int, int, int, str]] = []
+    for base_index, value in enumerate(bases):
+        if not _may_swap(kind, value):
+            continue
+        scores = _scores_for(value, flux, nova, flux_scores, nova_scores)
+        other = _other_recognizer(value, flux, nova)
+        for position, char in enumerate(value):
+            score = scores[position] if position < len(scores) else None
+            disagree = bool(other) and position < len(other) and other[position] != char
+            low = score is not None and score < _LOW_CONFIDENCE
+            if not low and not disagree:
+                continue
+            rank_score = score if score is not None else 1.0
+            for target_index, target in enumerate(_swap_targets(char)):
+                swapped = value[:position] + target + value[position + 1 :]
+                ranked.append((rank_score, position, base_index, target_index, swapped))
+    ranked.sort()
+    return ranked
+
+
+def _may_swap(kind: str, value: str) -> bool:
+    if kind == "agent":
+        return True
+    return kind == "lead" and any(char.isalpha() for char in value)
+
+
+def _scores_for(
+    value: str,
+    flux: str,
+    nova: str,
+    flux_scores: list[float],
+    nova_scores: list[float],
+) -> list[float]:
+    chosen: list[list[float]] = []
+    if value == flux and len(flux_scores) == len(value):
+        chosen.append(flux_scores)
+    if value == nova and len(nova_scores) == len(value):
+        chosen.append(nova_scores)
+    if not chosen:
+        return []
+    if len(chosen) == 1:
+        return chosen[0]
+    return [min(pair) for pair in zip(*chosen, strict=True)]
+
+
+def _other_recognizer(value: str, flux: str, nova: str) -> str:
+    if value == flux and nova and nova != flux:
+        return nova
+    if value == nova and flux and flux != nova:
+        return flux
+    return ""
+
+
+def _swap_targets(char: str) -> list[str]:
+    targets: list[str] = []
+    for group in CONFUSION_SETS:
+        if char not in group:
+            continue
+        for other in group:
+            if other != char and other not in targets:
+                targets.append(other)
+    return targets

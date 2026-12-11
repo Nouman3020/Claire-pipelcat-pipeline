@@ -198,6 +198,7 @@ async def test_recorded_v1_sequence_keeps_the_final_already_received() -> None:
     assert hearing["nova_late"] is False
     assert hearing["nova_final_present"] is True
     assert hearing["nova_text"] == "one zero one"
+    assert hearing["nova_words"][0]["word"] == "one"
     assert hearing["nova_finalize_ms"] < 800
     await session.stop()
 

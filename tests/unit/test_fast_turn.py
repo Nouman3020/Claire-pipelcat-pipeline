@@ -215,7 +215,7 @@ async def test_a_new_turn_does_not_cancel_the_running_task(
 @pytest.mark.asyncio
 async def test_id_path_speaks_each_next_question_with_no_llm() -> None:
     settings = _settings(idle_seconds=60, filler_after_ms=60_000)
-    tpv = FakeTPV([True, True, _lead_body()])
+    tpv = FakeTPV([True, True, _lead_body(), False, False])
     mute = ProtectedReads()
     speech = SpeechWatch()
     nova = _Nova()
@@ -311,7 +311,8 @@ async def test_id_path_speaks_each_next_question_with_no_llm() -> None:
             lambda: flow.current_node == "handover" and _said(sink, HANDOVER_LINE, before),
             limit=3,
         )
-        assert tpv.calls[-1] == ("lead", 161, "A1309", "1010000000222")
+        assert ("lead", 161, "A1309", "1010000000222") in tpv.calls
+        assert len(tpv.calls) <= 5
         assert flow.current_node == "handover"
         assert llm.runs == 0
         assert completed

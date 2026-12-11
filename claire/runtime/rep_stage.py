@@ -31,14 +31,21 @@ from claire.domain.models import LeadScript, Outcome
 from claire.observability import log_rep_id_diagnostics
 from claire.runtime.close import close_from_flow
 from claire.runtime.id_candidates import (
+    IdAttempt,
     LeadBuffer,
     build_candidates,
     continuation_piece,
     lead_needs_hold,
+    ordered_attempts,
     retry_candidates,
 )
 from claire.runtime.id_fast import contains_hold_phrase, should_take_fast_path
-from claire.runtime.ids import MAX_ID_LENGTH, MIN_ID_LENGTH, normalize_spoken_id
+from claire.runtime.ids import (
+    MAX_ID_LENGTH,
+    MIN_ID_LENGTH,
+    align_word_confidence,
+    normalize_spoken_id,
+)
 from claire.runtime.node_ref import current_node
 from claire.runtime.nova_id import arm_nova, disarm_nova
 from claire.runtime.pipeline import PATIENT_EOT
@@ -61,6 +68,15 @@ HOLD_LINE = "Sure, take your time."
 HOLD_STILL = "I'm still here whenever you're ready."
 HOLD_SILENCE_SECONDS = 60.0
 NOT_FOUND = "Sorry, I couldn't find that {field}. Could you say it again, a little slower?"
+LEAD_GROUPS = (
+    "Sorry, I couldn't find that Lead Reference. Could you say it again in small groups, "
+    "like one-zero-one, then double-zero?"
+)
+AGENT_SPELL = (
+    "Sorry, I couldn't find that Agent ID. Could you spell any letters using words, "
+    "like B as in Bravo, T as in Tango?"
+)
+_AMBIGUOUS_DIGITS = frozenset("80125")
 GO_ON = "Go on."
 LEAD_HOLD_S = 1.5
 LEAD_CONTINUATION_S = 1.2
@@ -549,31 +565,177 @@ async def _validate_candidates(
     if not values:
         _log_ids(fm, kind, hearing, candidates=[])
         return await _format_problem(fm, kind, "empty")
-    accepted: str | None = None
-    tried: list[str] = []
-    for value in values[:3]:
-        if _id_problem(value, kind) is not None:
-            continue
-        tried.append(value)
-        try:
-            payload = await _with_filler(fm, _validate(fm, kind, value))
-        except TPVUncertain:
-            return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
-        if _is_valid(payload):
-            accepted = value
-            if kind == "lead":
-                fm.state["lead_payload"] = payload
-            break
-    _log_ids(fm, kind, hearing, candidates=values, accepted=accepted)
-    if accepted is not None:
-        _cancel_lead_hold(fm)
-        return accepted
-    if not tried:
+    attempts = _attempts(fm, kind, hearing, values)
+    if not attempts:
         problem = _id_problem(values[0], kind) or "bad"
+        _log_ids(fm, kind, hearing, candidates=values)
+        if problem == "bad" and all(value in _rejected(fm) for value in values if value):
+            return await _reject(fm, key, _FIELD[kind], _again(kind), _reject_line(kind, values[0]))
         return await _format_problem(fm, kind, problem)
+    results = await _check_attempts(fm, kind, attempts)
+    winner, reason = _choose(attempts, results)
+    _remember_invalid(fm, attempts, results, winner)
+    accepted = attempts[winner].value if winner is not None else None
+    variant = attempts[winner].variant if winner is not None else "none"
+    _log_ids(
+        fm,
+        kind,
+        hearing,
+        candidates=[item.value for item in attempts],
+        accepted=accepted,
+        variant=variant,
+    )
+    if winner is not None:
+        payload = results[winner]
+        if kind == "lead" and isinstance(payload, dict):
+            fm.state["lead_payload"] = payload
+        _log_variant(fm, variant)
+        _cancel_lead_hold(fm)
+        return accepted or ""
+    if reason == "uncertain":
+        return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
     if kind == "lead":
-        _remember_lead_rejection(fm, tried)
-    return await _reject(fm, key, _FIELD[kind], _again(kind))
+        bases = [item.value for item in attempts if item.variant == "none"]
+        _remember_lead_rejection(fm, bases or [item.value for item in attempts])
+    heard = next((item.value for item in attempts if item.variant == "none"), attempts[0].value)
+    return await _reject(fm, key, _FIELD[kind], _again(kind), _reject_line(kind, heard))
+
+
+def _attempts(
+    fm: FlowManager,
+    kind: str,
+    hearing: dict[str, Any] | None,
+    values: list[str],
+) -> list[IdAttempt]:
+    flux = ""
+    nova = ""
+    flux_scores: list[float] = []
+    nova_scores: list[float] = []
+    if hearing is not None:
+        flux = normalize_spoken_id(str(hearing.get("flux_text") or ""), kind)
+        nova = normalize_spoken_id(str(hearing.get("nova_text") or ""), kind)
+        flux_scores = _hearing_scores(hearing, "flux", flux, kind)
+        nova_scores = _hearing_scores(hearing, "nova", nova, kind)
+    return ordered_attempts(
+        kind,
+        values,
+        flux=flux,
+        nova=nova,
+        flux_confidence=flux_scores,
+        nova_confidence=nova_scores,
+        rejected=_rejected(fm),
+        keep=lambda value: _id_problem(value, kind) is None,
+    )
+
+
+def _hearing_scores(
+    hearing: dict[str, Any],
+    side: str,
+    normalized: str,
+    kind: str,
+) -> list[float]:
+    rows = hearing.get(f"{side}_words")
+    if isinstance(rows, list) and rows:
+        pairs: list[tuple[str, float]] = []
+        for row in rows:
+            if isinstance(row, dict):
+                pairs.append((str(row.get("word") or ""), float(row.get("confidence") or 1)))
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                pairs.append((str(row[0]), float(row[1])))
+        if pairs:
+            produced, scores = align_word_confidence(pairs, kind)
+            if produced == normalized:
+                return scores
+    flat = hearing.get(f"{side}_word_confidence")
+    if (
+        isinstance(flat, list)
+        and len(flat) == len(normalized)
+        and all(isinstance(item, (int, float)) for item in flat)
+    ):
+        return [float(item) for item in flat]
+    return []
+
+
+def _rejected(fm: FlowManager) -> set[str]:
+    current = fm.state.get("rejected_ids")
+    if isinstance(current, set):
+        return current
+    stored: set[str] = set(current) if isinstance(current, list) else set()
+    fm.state["rejected_ids"] = stored
+    return stored
+
+
+async def _check_attempts(
+    fm: FlowManager,
+    kind: str,
+    attempts: list[IdAttempt],
+) -> list[Any]:
+    async def one(value: str) -> Any:
+        try:
+            return await _validate(fm, kind, value)
+        except TPVUncertain as exc:
+            return exc
+
+    mark_tpv_start(fm)
+    try:
+        found = await _with_filler(fm, asyncio.gather(*(one(item.value) for item in attempts)))
+    finally:
+        mark_tpv_end(fm)
+    return list(found)
+
+
+def _choose(attempts: list[IdAttempt], results: list[Any]) -> tuple[int | None, str]:
+    """Highest-ranked valid wins. Uncertain with no higher valid fails closed."""
+    winner: int | None = None
+    blocked = False
+    for index, result in enumerate(results):
+        if isinstance(result, BaseException) and not isinstance(result, TPVUncertain):
+            raise result
+        if isinstance(result, TPVUncertain):
+            if winner is None:
+                blocked = True
+            continue
+        if blocked:
+            return None, "uncertain"
+        if winner is None and _is_valid(result):
+            winner = index
+    if blocked and winner is None:
+        return None, "uncertain"
+    if winner is None:
+        return None, "invalid"
+    return winner, "ok"
+
+
+def _remember_invalid(
+    fm: FlowManager,
+    attempts: list[IdAttempt],
+    results: list[Any],
+    winner: int | None,
+) -> None:
+    rejected = _rejected(fm)
+    for index, (attempt, result) in enumerate(zip(attempts, results, strict=True)):
+        if index == winner or isinstance(result, BaseException):
+            continue
+        if not _is_valid(result):
+            rejected.add(attempt.value)
+
+
+def _reject_line(kind: str, heard: str) -> str:
+    if kind == "lead":
+        return LEAD_GROUPS
+    if kind == "agent" and (
+        any(char.isalpha() for char in heard) or any(char in _AMBIGUOUS_DIGITS for char in heard)
+    ):
+        return AGENT_SPELL
+    return NOT_FOUND.format(field=_FIELD[kind])
+
+
+def _log_variant(fm: FlowManager, variant: str) -> None:
+    call_sid = fm.state.get("call_sid")
+    logger.bind(
+        call_sid=call_sid if isinstance(call_sid, str) else "",
+        variant=variant,
+    ).info("rep id accepted")
 
 
 async def _begin_unknown_lead(
@@ -872,11 +1034,13 @@ def _log_ids(
     *,
     candidates: list[str],
     accepted: str | None = None,
+    variant: str = "none",
 ) -> None:
     stage = current_node(fm) or _KIND_NODE[kind]
     fields: dict[str, Any] = {
         "candidates": candidates,
         "accepted": accepted,
+        "variant": variant,
         **diagnostic_timings(fm),
     }
     if hearing is not None:
@@ -897,19 +1061,15 @@ def _log_ids(
 async def _validate(fm: FlowManager, kind: str, value: str) -> Any:
     client_id = fm.state.get("client_id")
     agent_id = fm.state.get("agent_id")
-    mark_tpv_start(fm)
-    try:
-        if kind == "client":
-            return await _tpv(fm).validate_client(int(value))
-        if kind == "agent":
-            if not isinstance(client_id, int):
-                raise TPVUncertain("client id missing")
-            return await _tpv(fm).validate_agent(client_id, value)
-        if not isinstance(client_id, int) or not isinstance(agent_id, str):
-            raise TPVUncertain("lead context missing")
-        return await _tpv(fm).validate_lead(client_id, agent_id, value)
-    finally:
-        mark_tpv_end(fm)
+    if kind == "client":
+        return await _tpv(fm).validate_client(int(value))
+    if kind == "agent":
+        if not isinstance(client_id, int):
+            raise TPVUncertain("client id missing")
+        return await _tpv(fm).validate_agent(client_id, value)
+    if not isinstance(client_id, int) or not isinstance(agent_id, str):
+        raise TPVUncertain("lead context missing")
+    return await _tpv(fm).validate_lead(client_id, agent_id, value)
 
 
 def _is_valid(payload: object) -> bool:
@@ -949,6 +1109,7 @@ async def _reject(
     field: str,
     label: str,
     again: Callable[[str], NodeConfig],
+    text: str | None = None,
 ) -> NodeResult:
     count = _bump(fm, field)
     await remember(fm, lambda state: state.attempts.update(dict(fm.state.get("attempts") or {})))
@@ -959,7 +1120,7 @@ async def _reject(
     limit = _settings(fm).rep_max_attempts
     if count >= limit:
         return await _end(fm, GENERIC_GOODBYE, flag="failed_gate")
-    return {"status": "invalid"}, again(NOT_FOUND.format(field=label))
+    return {"status": "invalid"}, again(text or NOT_FOUND.format(field=label))
 
 
 async def _format_miss(

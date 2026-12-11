@@ -1,4 +1,4 @@
-"""Candidate order, the letter alternate, and lead-reference chunk joining."""
+"""Candidate order, digit-run and letter swaps, and lead-reference chunk joining."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from claire.runtime.id_candidates import (
     LeadBuffer,
     build_candidates,
     lead_needs_hold,
+    ordered_attempts,
 )
 
 
@@ -22,7 +23,7 @@ def test_candidates_are_ordered_by_confidence_and_stop_is_the_callers_job() -> N
     assert ranked[0].source == "nova" or ranked[0].confidence == 0.9
 
 
-def test_agent_alternate_is_added_once_after_the_recognizers() -> None:
+def test_recognizers_do_not_get_a_blind_first_character_alternate() -> None:
     ranked = build_candidates(
         kind="agent",
         nova_text="A1309",
@@ -31,8 +32,7 @@ def test_agent_alternate_is_added_once_after_the_recognizers() -> None:
         flux_confidence=0.4,
     )
 
-    assert [item.value for item in ranked] == ["A1309", "81309"]
-    assert ranked[1].source == "alternate"
+    assert [item.value for item in ranked] == ["A1309"]
 
 
 def test_client_and_lead_do_not_get_a_letter_alternate() -> None:
@@ -45,6 +45,80 @@ def test_client_and_lead_do_not_get_a_letter_alternate() -> None:
     )
 
     assert [item.value for item in ranked] == ["101"]
+
+
+def test_a_short_zero_run_tries_plus_one_before_minus_one() -> None:
+    attempts = ordered_attempts("lead", ["101000000222"])
+
+    assert [(item.value, item.variant) for item in attempts] == [
+        ("101000000222", "none"),
+        ("1010000000222", "run_plus"),
+        ("10100000222", "run_minus"),
+    ]
+
+
+def test_low_confidence_eight_swaps_to_a_before_other_letters() -> None:
+    attempts = ordered_attempts(
+        "agent",
+        ["81309"],
+        flux="81309",
+        nova="81309",
+        flux_confidence=[0.46, 0.95, 0.95, 0.95, 0.95],
+    )
+
+    assert [item.value for item in attempts][:2] == ["81309", "A1309"]
+    assert attempts[1].variant == "letter_swap"
+
+
+def test_low_confidence_d_swaps_to_b_first() -> None:
+    attempts = ordered_attempts(
+        "agent",
+        ["DT248"],
+        flux="DT248",
+        nova="DT248",
+        flux_confidence=[0.4, 0.95, 0.99, 0.99, 0.99],
+    )
+
+    assert [item.value for item in attempts][1] == "BT248"
+    assert attempts[1].variant == "letter_swap"
+
+
+def test_a_clearly_heard_id_gets_no_letter_swaps() -> None:
+    attempts = ordered_attempts(
+        "agent",
+        ["A1309"],
+        flux="A1309",
+        nova="A1309",
+        flux_confidence=[0.95, 0.95, 0.95, 0.95, 0.95],
+        nova_confidence=[0.91, 0.99, 0.99, 0.99, 0.99],
+    )
+
+    assert [(item.value, item.variant) for item in attempts] == [("A1309", "none")]
+
+
+def test_a_confident_digit_run_still_gets_run_variants() -> None:
+    attempts = ordered_attempts(
+        "lead",
+        ["101000000222"],
+        flux="101000000222",
+        nova="101000000222",
+        flux_confidence=[0.95] * 12,
+    )
+
+    assert [item.variant for item in attempts] == ["none", "run_plus", "run_minus"]
+
+
+def test_disagreement_opens_one_swap_and_the_list_stops_at_three() -> None:
+    attempts = ordered_attempts("agent", ["AB2", "AB1"], flux="AB2", nova="AB1")
+
+    assert [item.value for item in attempts] == ["AB2", "AB1", "ABU"]
+    assert len(attempts) == 3
+
+
+def test_a_rejected_value_is_not_listed_again() -> None:
+    attempts = ordered_attempts("agent", ["81309", "A1309"], rejected={"81309", "A1309"})
+
+    assert attempts == []
 
 
 def test_a_late_nova_final_is_not_a_candidate() -> None:
