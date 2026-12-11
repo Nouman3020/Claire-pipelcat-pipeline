@@ -2,8 +2,14 @@
 and are never reworded. Change wording only here (tests import these constants)."""
 
 ACK = "Thank you."
+# Varied acknowledgements, picked deterministically (no randomness). Positive answers / values:
+ACKS = ("Thank you.", "Got it.", "Great, thank you.", "Perfect, thanks.")
+# After a "no" that continues the script (never "Perfect" or "Great" after a refusal):
+NEUTRAL_ACKS = ("Okay.", "Understood.", "Alright, thank you.")
+TAKE_YOUR_TIME = "Sure, take your time."
+BACK_TO_SCRIPT = "Let's continue with the verification."
 UPDATED = "Thank you, I've updated that."
-REASK_YES_NO = "Sorry, I need a yes or no answer."
+REASK_YES_NO = "Sorry, I just need a yes or no for this one."
 REASK_VALUE = "Sorry, I didn't catch that."
 ASK_FULL_NAME = "Could you please tell me your full name, first and last?"
 ASK_SPELL = "Could you spell your {part} for me, please?"

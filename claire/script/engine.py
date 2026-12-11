@@ -59,6 +59,8 @@ class EngineSettings(BaseModel):
     max_turns_per_question: int = 10
     address_required: tuple[str, ...] = ("street", "state", "zip")
     introduction: str = ""  # TPV360_CUSTOMER_INTRODUCTION
+    vary_acknowledgements: bool = True  # "Got it." / "Great, thank you." ... instead of one phrase
+    max_asides: int = 3  # side questions answered per script question before steering back
 
 
 class Phase(StrEnum):
@@ -126,6 +128,38 @@ class CustomerEngine:
         if self.finished:
             raise RuntimeError("finished")
         return self._step(self._last_say)
+
+    def hold(self) -> Step:
+        """Caller asked for a moment ("hold on", "one sec"): acknowledge and wait. No counters
+        change; the next turn answers the same question."""
+        self._require_active()
+        self._new_flags = []
+        q = self.current_question
+        return Step(
+            say=P.TAKE_YOUR_TIME,
+            expect=self.expect,
+            question_key=q.key if q else None,
+            waiting=True,
+        )
+
+    def aside(self, answer: str) -> Step:
+        """Caller went off-script (a side question, small talk). `answer` is ONE short sentence
+        from the runtime (LLM, fixed facts only). Claire says it, then repeats the pending
+        prompt, word for word. After `max_asides` on one question she steers back instead."""
+        self._require_active()
+        self._new_flags = []
+        self._asides += 1
+        if self._asides > self.s.max_asides:
+            if self._asides == self.s.max_asides + 1:
+                self._flag(f"aside_limit:{self.current_question.key}")
+            return self._step(P.join(P.BACK_TO_SCRIPT, self._last_say))
+        return self._step(P.join(answer, self._last_say))
+
+    def _require_active(self) -> None:
+        if self.finished:
+            raise RuntimeError("finished")
+        if self._phase == Phase.WAIT_EDIT:
+            raise RuntimeError("waiting for on_edit_result()")
 
     def abort(self) -> Outcome:
         if not self.finished:
@@ -358,13 +392,20 @@ class CustomerEngine:
     def _negative_final(self, q: Question) -> Step:
         self._stage(q, positive=False)
         if q.continue_on_negative:
-            return self._advance([P.ACK])
+            return self._advance([self._ack(positive=False)])
         self.outcome = Outcome.DECLINED
         return self._done(P.HOLD_DECLINE)
 
-    def _positive(self, q: Question, prefix: str = P.ACK) -> Step:
+    def _positive(self, q: Question, prefix: str | None = None) -> Step:
         self._stage(q, positive=True)
-        return self._advance([prefix])
+        return self._advance([prefix or self._ack(positive=True)])
+
+    def _ack(self, positive: bool) -> str:
+        """Deterministic variety: rotates with the number of answers given so far."""
+        if not self.s.vary_acknowledgements:
+            return P.ACK
+        options = P.ACKS if positive else P.NEUTRAL_ACKS
+        return options[(len(self.staged) - 1) % len(options)]
 
     def _unclear(self, q: Question) -> Step:
         self._unclear_n += 1
@@ -393,6 +434,7 @@ class CustomerEngine:
         self._cand_address: Address | None = None
         self._changes: dict[str, str] = {}
         self._spell_target = ""
+        self._asides = 0
         self._slots = AddressSlots()
         self._heard_all = AddressSlots()
         self._asked_text = ""

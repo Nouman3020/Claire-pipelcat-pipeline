@@ -19,7 +19,7 @@ import pytest
 
 from claire.domain.models import EditTagRequest, Expect, IdentityKind, Intent, Outcome, Turn
 from claire.script import phrases as P
-from claire.script.engine import CustomerEngine
+from claire.script.engine import CustomerEngine, EngineSettings
 from claire.script.finalize import FinalStatus, finalize
 from claire.script.loader import DispositionPolicy, load_lead
 from claire.speech import spell_out
@@ -53,7 +53,7 @@ GOOD = {
 
 @pytest.fixture
 def engine():
-    return CustomerEngine(load_lead(RAW))
+    return CustomerEngine(load_lead(RAW), EngineSettings(vary_acknowledgements=False))
 
 
 def answers(engine):

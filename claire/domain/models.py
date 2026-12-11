@@ -157,6 +157,7 @@ class Step(BaseModel):
        in order (stop at the first failure), then engine.on_edit_result(all_ok) for the next step.
        An address correction is several edit-tag calls (street, city, state, zip...).
     2. Otherwise speak `say` word for word and wait for `expect`.
+    3. `waiting`: the caller asked for a moment. Don't re-prompt on silence; use the long idle wait.
     """
 
     say: str
@@ -164,5 +165,6 @@ class Step(BaseModel):
     question_key: str | None = None
     edits: list[EditTagRequest] = Field(default_factory=list)
     done: bool = False
+    waiting: bool = False
     outcome: Outcome | None = None
     flags: list[str] = Field(default_factory=list)  # new flags raised on this transition
