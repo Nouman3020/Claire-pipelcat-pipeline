@@ -7,6 +7,8 @@ claim -> (Phase 6 finalize writes go here) -> ``CallStore.end`` -> record file
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +73,10 @@ async def close_from_flow(fm: Any, *, flag: str | None) -> bool:
             "close skipped, call context missing"
         )
         return False
+    if flag == "caller_hangup":
+        from claire.runtime.lifecycle import on_caller_hangup
+
+        await on_caller_hangup(fm)
     raw_disposition = fm.state.get("disposition_id")
     disposition_id = raw_disposition if isinstance(raw_disposition, int) else None
     outcome = _outcome(fm.state.get("outcome"))
@@ -81,6 +87,7 @@ async def close_from_flow(fm: Any, *, flag: str | None) -> bool:
         tpv=fm.state.get("tpv"),
         flag=flag,
         outcome=outcome,
+        final_status=_final_status(fm.state.get("final_status")),
         disposition_id=disposition_id,
         record_transcripts=bool(settings.record_transcripts),
     )
@@ -93,6 +100,11 @@ async def _stop_side_channels(fm: Any) -> None:
         handle.cancel()
         fm.state["lead_hold_handle"] = None
         fm.state["lead_hold_token"] = None
+    task = fm.state.get("customer_hold_task")
+    if task is not None and not task.done() and task is not asyncio.current_task():
+        task.cancel()
+        with contextlib.suppress(Exception):
+            await task
     nova = fm.state.get("nova")
     stop = getattr(nova, "stop", None)
     if not callable(stop):
@@ -139,14 +151,16 @@ async def _seal(
         return None
     if state.stage is Stage.ENDED:
         return state
+    answers = list(state.staged_answers)
     try:
-        return await calls.end(call_sid, outcome, final_status, disposition_id)
+        ended = await calls.end(call_sid, outcome, final_status, disposition_id)
     except CallNotFound:
         logger.bind(call_sid=call_sid).error("close skipped, call missing")
         return None
     except Exception as exc:
         logger.bind(call_sid=call_sid).error("close end failed: {}", type(exc).__name__)
         return None
+    return ended.model_copy(update={"staged_answers": answers})
 
 
 async def _disconnected(
@@ -166,6 +180,17 @@ async def _disconnected(
         await tpv.call_event("disconnected", disposition_id)
     except Exception as exc:
         logger.bind(call_sid=call_sid).info("disconnect event not sent: {}", type(exc).__name__)
+
+
+def _final_status(value: object) -> FinalStatus:
+    if isinstance(value, FinalStatus):
+        return value
+    if isinstance(value, str):
+        try:
+            return FinalStatus(value)
+        except ValueError:
+            return FinalStatus.SKIPPED
+    return FinalStatus.SKIPPED
 
 
 def _outcome(value: object) -> Outcome:

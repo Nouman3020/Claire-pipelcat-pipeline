@@ -81,6 +81,18 @@ async def _submit_fast(flow: Any, kind: str) -> None:
         submit_lead_reference,
     )
 
+    if kind == "yesno":
+        from claire.runtime.customer_stage import customer_handler_failed, submit_fast_yes_no
+
+        try:
+            result = await submit_fast_yes_no(flow)
+        except Exception as exc:
+            _log(flow, "fast path failed: {}", type(exc).__name__)
+            result = await customer_handler_failed(flow, exc)
+        from claire.runtime.customer_stage import surface_customer
+
+        await surface_customer(flow, result)
+        return
     handler = {
         "client": submit_client_id,
         "agent": submit_agent_id,
@@ -103,7 +115,24 @@ async def _start_deferred(flow: Any) -> None:
     from claire.runtime.id_fast import contains_hold_phrase, should_take_fast_path
     from claire.runtime.nova_id import KIND_FOR_NODE
 
-    kind = KIND_FOR_NODE.get(current_node(flow), "")
+    node = current_node(flow)
+    kind = KIND_FOR_NODE.get(node, "")
+    if node.startswith("customer_"):
+        from claire.runtime.customer_stage import fast_kind
+
+        customer_kind = fast_kind(node, text)
+        if customer_kind and not fast_busy(flow):
+            spawn_fast(flow, customer_kind)
+            return
+        if contains_hold_phrase(text):
+            from claire.runtime.customer_stage import hold_on as customer_hold
+
+            await customer_hold({}, flow)
+            return
+        from claire.runtime.customer_stage import clarify as customer_clarify
+
+        await customer_clarify({}, flow)
+        return
     if (
         kind
         and should_take_fast_path(text)

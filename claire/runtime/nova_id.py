@@ -38,6 +38,16 @@ KIND_FOR_NODE = {
     "lead_reference": "lead",
 }
 
+
+def hearing_kind(node: str) -> str:
+    """Rep ID nodes, plus customer value and spelling steps. Yes/no does not open Nova."""
+    kind = KIND_FOR_NODE.get(node, "")
+    if kind:
+        return kind
+    if node.startswith("customer_value_") or node.startswith("customer_spell_"):
+        return "customer"
+    return ""
+
 FinalHandler = Callable[..., Awaitable[None]]
 
 
@@ -331,7 +341,7 @@ class NovaFinalizeGate(FrameProcessor):
             flow = self._flow() if callable(self._flow) else self._flow
             from claire.runtime.node_ref import current_node
 
-            kind = KIND_FOR_NODE.get(current_node(flow) if flow is not None else "")
+            kind = hearing_kind(current_node(flow) if flow is not None else "")
             if kind:
                 if flow is not None and hasattr(flow, "state"):
                     from claire.runtime.turn_clock import mark_user_stopped

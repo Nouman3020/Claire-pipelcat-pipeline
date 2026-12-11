@@ -6,6 +6,7 @@ TPVUncertain. Exception text and logs never include response bodies or receipt k
 
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Any
 
@@ -20,6 +21,12 @@ from claire.tpv.receipts import ReceiptStore
 _AGENT_API = "/api/ai-agent"
 _EVENT_TYPES = frozenset({"created", "disconnected"})
 _DROPPED = frozenset({"yes", "no"})
+
+
+def edit_receipt_key(request: EditTagRequest) -> str:
+    """One key per meta. The value is hashed so it never appears in Redis."""
+    digest = hashlib.sha256(request.value.encode("utf-8")).hexdigest()[:12]
+    return f"edit:{request.lead_id}:{request.field_id}:{request.meta_key}:{digest}"
 
 
 class TPV360Client:
@@ -119,7 +126,8 @@ class TPV360Client:
             "metaKey": request.meta_key,
             "value": request.value,
         }
-        key = f"edit:{request.lead_id}:{question_id}:{attempt}"
+        del question_id, attempt
+        key = edit_receipt_key(request)
         await self._mutate(call_sid, key, Op.EDIT_TAG, f"{_AGENT_API}/edit-tag", body)
 
     async def _save_answer(self, call_sid: str, answer: SaveAnswer) -> None:
