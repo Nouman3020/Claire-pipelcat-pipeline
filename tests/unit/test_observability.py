@@ -103,6 +103,45 @@ def test_google_genai_logger_is_warning(restore_logging: None) -> None:
     assert logging.getLogger("httpcore").level == logging.WARNING
 
 
+def test_pretty_prints_bound_extra_fields_except_call_sid(
+    restore_logging: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from claire.observability import log_rep_id_diagnostics, log_turn
+
+    class _Settings:
+        debug_log_rep_ids = True
+        log_level = "DEBUG"
+        call_sid = "CA1"
+
+    setup_logging(level="DEBUG", log_format="pretty", stderr_is_tty=False)
+    log_turn(
+        "CA1",
+        "rep",
+        {"stt_to_decision_ms": 12, "llm_ms": 0, "tpv_ms": 40, "to_first_audio_ms": 90},
+    )
+    log_rep_id_diagnostics(
+        _Settings(),
+        stage="lead_reference",
+        nova_transcript="one",
+        candidates=["101"],
+        accepted="101",
+        user_stopped_to_tpv_ms=20,
+        brace="{'x'}",
+    )
+    text = capsys.readouterr().err
+    assert "Traceback" not in text
+    assert "stt_to_decision_ms=12" in text
+    assert "llm_ms=0" in text
+    assert "tpv_ms=40" in text
+    assert "to_first_audio_ms=90" in text
+    assert "nova_transcript=one" in text
+    assert "candidates=['101']" in text
+    assert "accepted=101" in text
+    assert "user_stopped_to_tpv_ms=20" in text
+    assert "call_sid=" not in text
+    assert "CA1" not in text
+
+
 def test_pretty_braces_and_simulated_turn_log_no_exception(
     restore_logging: None, capsys: pytest.CaptureFixture[str]
 ) -> None:

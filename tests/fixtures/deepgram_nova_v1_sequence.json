@@ -1,0 +1,75 @@
+[
+  {
+    "type": "Results",
+    "channel_index": [0, 1],
+    "duration": 0.4,
+    "start": 0.0,
+    "is_final": false,
+    "speech_final": false,
+    "from_finalize": false,
+    "channel": {
+      "alternatives": [
+        {
+          "transcript": "one",
+          "confidence": 0.4,
+          "words": [{"word": "one", "start": 0.0, "end": 0.3, "confidence": 0.4}]
+        }
+      ]
+    },
+    "metadata": {
+      "request_id": "nova-turn-1",
+      "model_uuid": "nova-3-general",
+      "model_info": {"name": "nova-3-general", "version": "2024-09-01", "arch": "nova-3"}
+    }
+  },
+  {
+    "type": "Results",
+    "channel_index": [0, 1],
+    "duration": 1.2,
+    "start": 0.0,
+    "is_final": true,
+    "speech_final": true,
+    "from_finalize": false,
+    "channel": {
+      "alternatives": [
+        {
+          "transcript": "one zero one",
+          "confidence": 0.97,
+          "words": [
+            {"word": "one", "start": 0.0, "end": 0.3, "confidence": 0.99},
+            {"word": "zero", "start": 0.3, "end": 0.6, "confidence": 0.96},
+            {"word": "one", "start": 0.6, "end": 0.9, "confidence": 0.96}
+          ]
+        }
+      ]
+    },
+    "metadata": {
+      "request_id": "nova-turn-1",
+      "model_uuid": "nova-3-general",
+      "model_info": {"name": "nova-3-general", "version": "2024-09-01", "arch": "nova-3"}
+    }
+  },
+  {
+    "type": "Results",
+    "channel_index": [0, 1],
+    "duration": 1.2,
+    "start": 0.0,
+    "is_final": true,
+    "speech_final": true,
+    "from_finalize": true,
+    "channel": {
+      "alternatives": [
+        {
+          "transcript": "",
+          "confidence": 0.0,
+          "words": []
+        }
+      ]
+    },
+    "metadata": {
+      "request_id": "nova-turn-1",
+      "model_uuid": "nova-3-general",
+      "model_info": {"name": "nova-3-general", "version": "2024-09-01", "arch": "nova-3"}
+    }
+  }
+]

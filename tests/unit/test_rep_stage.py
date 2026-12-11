@@ -164,6 +164,17 @@ def _lead_body() -> dict:
     return json.loads(_FIXTURE.read_text())
 
 
+async def _release_lead(fm: SimpleNamespace) -> tuple[dict[str, str], dict]:
+    from claire.runtime.rep_stage import expire_lead_hold
+
+    token = fm.state.get("lead_hold_token")
+    assert token is not None
+    await expire_lead_hold(fm, token)
+    outcome = fm.state.get("lead_outcome")
+    assert isinstance(outcome, tuple)
+    return outcome
+
+
 @pytest.mark.asyncio
 async def test_client_id_valid() -> None:
     tpv = FakeTPV([True])
@@ -289,9 +300,12 @@ async def test_lead_reference_valid_sets_script_and_keyterms() -> None:
     body = _lead_body()
     tpv = FakeTPV([body])
     fm = _flow(tpv, client_id=161, agent_id="AB1")
-    result, node = await submit_lead_reference(
+    held, _holding = await submit_lead_reference(
         {"lead_reference": "L one two three", "confirmed": True}, fm
     )
+    assert held == {"status": "holding"}
+    assert tpv.calls == []
+    result, node = await _release_lead(fm)
     assert result == {"status": "ok"}
     assert node["name"] == "handover"
     assert _spoken(node) == HANDOVER_LINE
@@ -318,10 +332,12 @@ async def test_lead_reference_invalid_then_valid() -> None:
     body = _lead_body()
     tpv = FakeTPV([{"isValid": False, "status": "success"}, body])
     fm = _flow(tpv, client_id=161, agent_id="AB1")
-    result, node = await submit_lead_reference({"lead_reference": "L111", "confirmed": True}, fm)
+    await submit_lead_reference({"lead_reference": "L111", "confirmed": True}, fm)
+    result, node = await _release_lead(fm)
     assert result == {"status": "invalid"}
     assert _spoken(node) == NOT_FOUND.format(field="Lead Reference")
-    result, node = await submit_lead_reference({"lead_reference": "L123", "confirmed": True}, fm)
+    await submit_lead_reference({"lead_reference": "L123", "confirmed": True}, fm)
+    result, node = await _release_lead(fm)
     assert result == {"status": "ok"}
     assert node["name"] == "handover"
     assert len(tpv.calls) == 2
@@ -329,10 +345,12 @@ async def test_lead_reference_invalid_then_valid() -> None:
 
 @pytest.mark.asyncio
 async def test_lead_reference_attempts_exhausted() -> None:
-    tpv = FakeTPV([{"isValid": False}, {"isValid": False}])
+    tpv = FakeTPV([{"isValid": False}, {"isValid": False}, {"isValid": False}])
     fm = _flow(tpv, _settings(rep_max_attempts=2), client_id=161, agent_id="AB1")
     await submit_lead_reference({"lead_reference": "L111", "confirmed": True}, fm)
-    result, node = await submit_lead_reference({"lead_reference": "L222", "confirmed": True}, fm)
+    await _release_lead(fm)
+    await submit_lead_reference({"lead_reference": "L222", "confirmed": True}, fm)
+    result, node = await _release_lead(fm)
     assert result == {"status": "ended"}
     assert _spoken(node) == GENERIC_GOODBYE
     assert "failed_gate" in fm.state["calls"].state.flags
@@ -345,7 +363,8 @@ async def test_lead_reference_uncertain_is_not_resent() -> None:
 
     tpv = FakeTPV([TPVUncertain("down")])
     fm = _flow(tpv, client_id=161, agent_id="AB1")
-    result, node = await submit_lead_reference({"lead_reference": "L123", "confirmed": True}, fm)
+    await submit_lead_reference({"lead_reference": "L123", "confirmed": True}, fm)
+    result, node = await _release_lead(fm)
     assert result == {"status": "ended"}
     assert _spoken(node) == UNCERTAIN_LINE
     assert len(tpv.calls) == 1
@@ -360,7 +379,8 @@ async def test_lead_reference_preflight_failure(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("claire.runtime.rep_stage.load_lead", explode)
     tpv = FakeTPV([{"isValid": True, "status": "success"}])
     fm = _flow(tpv, client_id=161, agent_id="AB1")
-    result, node = await submit_lead_reference({"lead_reference": "L123", "confirmed": True}, fm)
+    await submit_lead_reference({"lead_reference": "L123", "confirmed": True}, fm)
+    result, node = await _release_lead(fm)
     assert result == {"status": "ended"}
     assert _spoken(node) == PREFLIGHT_LINE
     assert "script_preflight_failed" in fm.state["calls"].state.flags
@@ -507,7 +527,7 @@ async def test_clarify_uses_opening_text_for_the_recording_fact() -> None:
 @pytest.mark.asyncio
 async def test_hold_on_nudges_then_closes_after_idle(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("claire.runtime.rep_stage.HOLD_SILENCE_SECONDS", 0.01)
-    fm = _flow(FakeTPV([]), _settings(idle_seconds=0.01))
+    fm = _flow(FakeTPV([]), _settings(idle_seconds=0.01), last_transcript="hold on")
     result, node = await hold_on({}, fm)
     assert result == {"status": "holding"}
     assert node is NO_RESPONSE
@@ -533,7 +553,8 @@ async def test_invalid_value_never_acks_and_calls_tpv_once() -> None:
     fm = _flow(tpv, client_id=161, agent_id="AB1")
     _, client = await submit_client_id({"client_id": "161"}, fm)
     _, agent = await submit_agent_id({"agent_id": "AB1"}, fm)
-    _, lead = await submit_lead_reference({"lead_reference": "L111"}, fm)
+    await submit_lead_reference({"lead_reference": "L111"}, fm)
+    _, lead = await _release_lead(fm)
     for node, field, nxt in (
         (client, "Client ID", ASK_AGENT),
         (agent, "Agent ID", ASK_LEAD),
@@ -557,7 +578,8 @@ async def test_transcript_wins_and_log_has_lengths_only(capsys: pytest.CaptureFi
     tpv = FakeTPV([_lead_body()])
     fm = _flow(tpv, client_id=161, agent_id="AB1", last_transcript=spoken)
     try:
-        result, node = await submit_lead_reference({"lead_reference": "101000222"}, fm)
+        await submit_lead_reference({"lead_reference": "101000222"}, fm)
+        result, node = await _release_lead(fm)
     finally:
         logger.remove()
     assert result == {"status": "ok"}
@@ -793,6 +815,7 @@ async def test_short_lead_with_known_length_says_go_on_and_does_not_validate() -
     )
     result, _node = await submit_lead_reference({"lead_reference": "101"}, fm)
     assert result == {"status": "holding"}
+    assert fm.state["lead_hold_delay"] == 1.5
     assert tpv.calls == []
     token = fm.state["lead_hold_token"]
     await expire_lead_hold(fm, token)
@@ -802,6 +825,82 @@ async def test_short_lead_with_known_length_says_go_on_and_does_not_validate() -
     from claire.runtime.rep_stage import _cancel_lead_hold
 
     _cancel_lead_hold(fm)
+
+
+@pytest.mark.asyncio
+async def test_unknown_length_holds_and_joins_speech_inside_the_window() -> None:
+    from claire.runtime.rep_stage import LEAD_CONTINUATION_S
+
+    tpv = FakeTPV([_lead_body()])
+    fm = _flow(tpv, client_id=161, agent_id="AB1")
+    first, _node = await submit_lead_reference({"lead_reference": "101"}, fm)
+    assert first == {"status": "holding"}
+    assert fm.state["lead_hold_delay"] == LEAD_CONTINUATION_S
+    assert tpv.calls == []
+    second, _node = await submit_lead_reference({"lead_reference": "0000000222"}, fm)
+    assert second == {"status": "holding"}
+    assert tpv.calls == []
+    result, node = await _release_lead(fm)
+    assert result == {"status": "ok"}
+    assert node["name"] == "handover"
+    assert tpv.calls == [("lead", 161, "AB1", "1010000000222")]
+
+
+@pytest.mark.asyncio
+async def test_rejected_lead_joins_the_next_turn_within_four_seconds() -> None:
+    tpv = FakeTPV([{"isValid": False}, {"isValid": False}, _lead_body()])
+    fm = _flow(tpv, client_id=161, agent_id="AB1")
+    await submit_lead_reference({"lead_reference": "101"}, fm)
+    await _release_lead(fm)
+    await submit_lead_reference({"lead_reference": "0000000222"}, fm)
+    result, node = await _release_lead(fm)
+    assert result == {"status": "ok"}
+    assert node["name"] == "handover"
+    assert tpv.calls == [
+        ("lead", 161, "AB1", "101"),
+        ("lead", 161, "AB1", "0000000222"),
+        ("lead", 161, "AB1", "1010000000222"),
+    ]
+    assert fm.state["attempts"]["lead_reference"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_lead_is_not_joined_after_four_seconds() -> None:
+    import time
+
+    tpv = FakeTPV([{"isValid": False}, {"isValid": False}])
+    fm = _flow(tpv, client_id=161, agent_id="AB1")
+    await submit_lead_reference({"lead_reference": "101"}, fm)
+    await _release_lead(fm)
+    fm.state["lead_rejected_at"] = time.monotonic() - 4.1
+    await submit_lead_reference({"lead_reference": "0000000222"}, fm)
+    result, node = await _release_lead(fm)
+    assert result == {"status": "invalid"}
+    assert _spoken(node) == NOT_FOUND.format(field="Lead Reference")
+    assert tpv.calls == [
+        ("lead", 161, "AB1", "101"),
+        ("lead", 161, "AB1", "0000000222"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_retry_join_keeps_recognizer_variants_inside_three_calls() -> None:
+    tpv = FakeTPV([{"isValid": False}, {"isValid": False}, {"isValid": False}, _lead_body()])
+    fm = _flow(tpv, client_id=161, agent_id="AB1")
+    await submit_lead_reference({"lead_reference": "101"}, fm)
+    await _release_lead(fm)
+    fm.state["id_hearing"] = _hearing(
+        "lead", "2222", "3333", nova_confidence=0.9, flux_confidence=0.2
+    )
+    await submit_lead_reference({"lead_reference": "x"}, fm)
+    result, _node = await _release_lead(fm)
+    assert result == {"status": "ok"}
+    assert tpv.calls == [
+        ("lead", 161, "AB1", "101"),
+        ("lead", 161, "AB1", "2222"),
+        ("lead", 161, "AB1", "3333"),
+        ("lead", 161, "AB1", "1012222"),
+    ]
 
 
 def test_id_prompt_opens_nova_before_it_is_spoken() -> None:

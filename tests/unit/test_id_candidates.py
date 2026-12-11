@@ -60,6 +60,14 @@ def test_a_late_nova_final_is_not_a_candidate() -> None:
     assert [item.value for item in ranked] == ["1010000000223"]
 
 
+def test_retry_candidates_try_the_new_value_before_the_concatenation() -> None:
+    from claire.runtime.id_candidates import retry_candidates
+
+    ranked = retry_candidates(["2222", "3333"], "101")
+
+    assert ranked == ["2222", "3333", "1012222"]
+
+
 def test_lead_hold_only_when_shorter_than_expected_or_minimum() -> None:
     assert lead_needs_hold("101", minimum=3, expected=13) is True
     assert lead_needs_hold("101", minimum=3, expected=None) is False

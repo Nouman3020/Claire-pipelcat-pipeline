@@ -67,6 +67,25 @@ def lead_needs_hold(value: str, *, minimum: int, expected: int | None) -> bool:
     return len(value) < minimum
 
 
+def retry_candidates(
+    new_values: list[str],
+    previous: str | None,
+    *,
+    limit: int = 3,
+) -> list[str]:
+    """New values first, then previous+new. Never more than `limit`."""
+    ordered: list[str] = []
+    for value in new_values:
+        if value and value not in ordered:
+            ordered.append(value)
+    if previous:
+        for value in list(ordered):
+            combined = previous + value
+            if combined not in ordered:
+                ordered.append(combined)
+    return ordered[:limit]
+
+
 def continuation_piece(previous: str, candidate: str) -> str:
     """Drop a re-hear of digits already joined. A later chunk must not replace them."""
     if not previous or not candidate:

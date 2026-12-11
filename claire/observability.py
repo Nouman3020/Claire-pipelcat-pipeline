@@ -113,11 +113,35 @@ def setup_logging(
     _quiet_libraries()
 
 
+def _pretty_value(value: object) -> str:
+    text = str(value).replace("\n", " ")
+    return text.replace("{", "{{").replace("}", "}}")
+
+
+def _pretty_extra(record: dict[str, Any]) -> str:
+    """Bound fields as key=value. call_sid stays out of the line. One dict level is flattened."""
+    extra = record.get("extra")
+    if not isinstance(extra, dict):
+        return ""
+    parts: list[str] = []
+    for key, value in extra.items():
+        if key == "call_sid":
+            continue
+        if isinstance(value, dict):
+            parts.extend(f"{inner}={_pretty_value(item)}" for inner, item in value.items())
+        else:
+            parts.append(f"{key}={_pretty_value(value)}")
+    return " ".join(parts)
+
+
 def _pretty_line(record: dict[str, Any]) -> str:
     """One readable line. Newlines in the message would split an event across lines."""
     # Loguru format_map's this string. A message like "{'stream_id'}" must not
     # be treated as a format field. Escape only the message, not the time token.
     message = str(record["message"]).replace("\n", " ").replace("{", "{{").replace("}", "}}")
+    extra = _pretty_extra(record)
+    if extra:
+        message = f"{message} {extra}"
     time = record["time"]
     level = record["level"].name
     name = record["name"]

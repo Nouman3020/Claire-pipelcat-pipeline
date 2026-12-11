@@ -41,6 +41,17 @@ KIND_FOR_NODE = {
 FinalHandler = Callable[..., Awaitable[None]]
 
 
+def _join_parts(parts: list[tuple[str, float, list[float]]]) -> tuple[str, float, list[float]]:
+    if not parts:
+        return "", 0.0, []
+    words = [score for _text, _confidence, scores in parts for score in scores]
+    if words:
+        confidence = sum(words) / len(words)
+    else:
+        confidence = sum(part[1] for part in parts) / len(parts)
+    return " ".join(part[0] for part in parts), confidence, words
+
+
 class NovaTransport(Protocol):
     async def open(self) -> None: ...
 
@@ -88,11 +99,13 @@ class NovaCapture(DeepgramSTTService):
         channel = message.channel
         if channel is None or not channel.alternatives:
             return
-        if not message.is_final:
+        if not message.is_final or self._on_final is None:
             return
         alternative = channel.alternatives[0]
         text = alternative.transcript or ""
-        if not text or self._on_final is None:
+        from_finalize = bool(getattr(message, "from_finalize", False))
+        # A finalize flush often has no words. Still deliver it so the wait ends.
+        if not text and not from_finalize:
             return
         scores: list[float] = []
         for word in alternative.words or []:
@@ -100,7 +113,7 @@ class NovaCapture(DeepgramSTTService):
             if isinstance(confidence, (int, float)):
                 scores.append(float(confidence))
         mean = sum(scores) / len(scores) if scores else 0.0
-        await self._on_final(text, mean, scores)
+        await self._on_final(text, mean, scores, from_finalize)
 
 
 def build_nova_service(api_key: str) -> NovaCapture:
@@ -151,20 +164,31 @@ class NovaIdSession:
         self.open = False
         self.node = ""
         self._event = asyncio.Event()
-        self._pending: tuple[str, float, list[float]] | None = None
-        self._accepting = False
+        self._parts: list[tuple[str, float, list[float]]] = []
+        self._awaiting = False
+        self._sealed = False
         transport.on_final(self._on_final)
 
     async def _on_final(
         self,
-        text: str,
+        text: str = "",
         confidence: float = 0.0,
         words: list[float] | None = None,
+        from_finalize: bool = False,
     ) -> None:
-        if not self._accepting:
+        """Keep every is_final. A from_finalize message only flushes the tail."""
+        if self._sealed and not self._awaiting:
             return
-        self._pending = (text, float(confidence), list(words or []))
-        self._event.set()
+        if not self.open and not self._awaiting:
+            return
+        spoken = text.strip()
+        if spoken:
+            joined = " ".join(part[0] for part in self._parts)
+            duplicate = spoken == joined or (self._parts and self._parts[-1][0] == spoken)
+            if not duplicate:
+                self._parts.append((spoken, float(confidence), list(words or [])))
+        if self._awaiting and (from_finalize or bool(spoken)):
+            self._event.set()
 
     async def prepare(self, setup: FrameProcessorSetup) -> None:
         prepare = getattr(self._transport, "prepare", None)
@@ -191,7 +215,9 @@ class NovaIdSession:
             return
         self.open = False
         self.node = ""
-        self._accepting = False
+        self._awaiting = False
+        self._sealed = False
+        self._parts = []
         try:
             await self._transport.close()
         except Exception as exc:
@@ -200,14 +226,16 @@ class NovaIdSession:
     async def send(self, audio: bytes, sample_rate: int) -> None:
         if not self.open:
             return
+        if self._sealed:
+            self._sealed = False
+            self._parts = []
         await self._transport.send_audio(audio, sample_rate)
 
     async def finalize(self, kind: str) -> dict[str, Any]:
-        """Ask Nova to finish this turn. After 800 ms, the caller uses Flux only."""
+        """Flush Nova's tail. Text from earlier is_final results is already kept."""
         started = time.monotonic()
-        self._pending = None
         self._event.clear()
-        self._accepting = True
+        self._awaiting = True
         late = False
         try:
             await self._transport.finalize()
@@ -216,22 +244,27 @@ class NovaIdSession:
         except TimeoutError:
             late = True
         finally:
-            self._accepting = False
+            self._awaiting = False
         elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
         if late:
             elapsed_ms = max(elapsed_ms, int(NOVA_FINALIZE_TIMEOUT_S * 1000))
-            text, confidence, words = "", 0.0, []
-            logger.bind(call_sid=self.call_sid).info(
-                "nova_late=true nova_finalize_ms={}", elapsed_ms
-            )
-        else:
-            text, confidence, words = self._pending or ("", 0.0, [])
+        text, confidence, words = _join_parts(self._parts)
+        self._parts = []
+        self._sealed = True
+        present = bool(text)
+        logger.bind(call_sid=self.call_sid).info(
+            "nova_late={} nova_finalize_ms={} nova_final_present={}",
+            late,
+            elapsed_ms,
+            present,
+        )
         return {
             "kind": kind,
             "nova_text": text,
             "nova_confidence": confidence,
             "nova_word_confidence": words,
             "nova_late": late,
+            "nova_final_present": present,
             "nova_finalize_ms": elapsed_ms,
             "flux_text": "",
             "flux_confidence": 0.0,
@@ -287,6 +320,10 @@ class NovaFinalizeGate(FrameProcessor):
             node = getattr(flow, "current_node", None) if flow is not None else None
             kind = KIND_FOR_NODE.get(node or "")
             if kind:
+                if flow is not None and hasattr(flow, "state"):
+                    from claire.runtime.turn_clock import mark_user_stopped
+
+                    mark_user_stopped(flow, fresh=not flow.state.get("lead_hold_token"))
                 hearing = await self._session.finalize(kind)
                 hearing["flux_text"] = frame.text or ""
                 hearing["flux_confidence"] = _mean_confidence(getattr(frame, "result", None))

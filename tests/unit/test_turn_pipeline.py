@@ -248,7 +248,8 @@ async def test_flux_turn_after_opening_invokes_client_tools(
             [_transcript(), ProposedUserStoppedSpeakingFrame()],
             lambda seen: bool(_llm_frames(seen)),
         )
-        assert "submit_client_id" in _tool_names(_llm_frames(frames)[0])
+        names = _tool_names(_llm_frames(frames)[0])
+        assert names == {"clarify", "hold_on", "end_call_request"}
 
 
 async def test_flux_turn_interrupts_unprotected_question(

@@ -35,10 +35,13 @@ from claire.runtime.id_candidates import (
     build_candidates,
     continuation_piece,
     lead_needs_hold,
+    retry_candidates,
 )
+from claire.runtime.id_fast import contains_hold_phrase, should_take_fast_path
 from claire.runtime.ids import MAX_ID_LENGTH, MIN_ID_LENGTH, normalize_spoken_id
 from claire.runtime.nova_id import arm_nova, disarm_nova
 from claire.runtime.pipeline import PATIENT_EOT
+from claire.runtime.turn_clock import diagnostic_timings, mark_tpv_end, mark_tpv_start
 from claire.script.loader import ScriptPreflightError, load_lead
 from claire.script.phrases import GENERIC_GOODBYE
 from claire.speech import ID_PATTERN
@@ -59,6 +62,8 @@ HOLD_SILENCE_SECONDS = 60.0
 NOT_FOUND = "Sorry, I couldn't find that {field}. Could you say it again, a little slower?"
 GO_ON = "Go on."
 LEAD_HOLD_S = 1.5
+LEAD_CONTINUATION_S = 1.2
+LEAD_RETRY_JOIN_S = 4.0
 _ID_NODES = frozenset({"opening", "client_id", "agent_id", "lead_reference"})
 _KIND_NODE = {"client": "client_id", "agent": "agent_id", "lead": "lead_reference"}
 NOT_HEARD = "Sorry, I didn't catch that {field}. Could you repeat it?"
@@ -86,21 +91,17 @@ ROLE = (
     "In an ID capture turn, do not speak. Call exactly one tool. Never decide the next step."
 )
 _STOP = "If they ask to stop or to speak to a person, call end_call_request."
-_SIDE = (
-    "If they ask who you are or why the IDs are needed, call clarify. "
-    "If they need a moment, call hold_on. Do not invent digits. "
-)
 CLIENT_TASK = (
-    "The caller is giving a Client ID. Do not speak. "
-    "Call submit_client_id with the digits they said. " + _SIDE + _STOP
+    "The caller may be giving a Client ID, or asking a side question. Do not speak. "
+    "Call clarify, hold_on, or end_call_request. Never invent digits. " + _STOP
 )
 AGENT_TASK = (
-    "The caller is giving an Agent ID. Do not speak. "
-    "Call submit_agent_id with the characters they said. " + _SIDE + _STOP
+    "The caller may be giving an Agent ID, or asking a side question. Do not speak. "
+    "Call clarify, hold_on, or end_call_request. Never invent digits. " + _STOP
 )
 LEAD_TASK = (
-    "The caller is giving a Lead Reference. Do not speak. "
-    "Call submit_lead_reference with the characters they said. " + _SIDE + _STOP
+    "The caller may be giving a Lead Reference, or asking a side question. Do not speak. "
+    "Call clarify, hold_on, or end_call_request. Never invent digits. " + _STOP
 )
 HANDOVER_TASK = (
     "The phone is being handed to the customer. Do not speak. "
@@ -219,6 +220,16 @@ async def recover_capture_silence(fm: FlowManager, node: str) -> None:
     if found is None or fm.state.get("ended") or fm.state.get("closed"):
         return
     _, handler = found
+    spoken = fm.state.get("last_transcript")
+    text = spoken if isinstance(spoken, str) else ""
+    if not should_take_fast_path(text):
+        try:
+            result = await _format_problem(fm, found[0], "empty")
+        except Exception as exc:
+            _log(fm, "capture recover failed: {}", type(exc).__name__)
+            return
+        await _surface_node(fm, result)
+        return
     try:
         _result, next_node = await handler({}, fm)
     except Exception as exc:
@@ -268,8 +279,16 @@ async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:
 
 
 async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:
-    """Give the caller time. One nudge after 60s of silence, then goodbye."""
+    """Give the caller time. One nudge after 60s of silence, then goodbye.
+
+    A hold is accepted only when the caller actually asked to wait. Otherwise
+    the turn is ID input, or the pending question is repeated.
+    """
     del args
+    transcript = fm.state.get("last_transcript")
+    text = transcript if isinstance(transcript, str) else ""
+    if not contains_hold_phrase(text):
+        return await _hold_rejected(fm, text)
     await cancel_hold(fm)
     await cancel_handover(fm)
     fm.state["holding"] = True
@@ -417,7 +436,10 @@ async def _submit_lead_reference(args: FlowArgs, fm: FlowManager) -> NodeResult:
     judged = await _judge(fm, args, "lead_reference", "lead")
     if not isinstance(judged, str):
         return judged
-    cleaned = judged
+    return await _accept_lead(fm, judged)
+
+
+async def _accept_lead(fm: FlowManager, cleaned: str) -> NodeResult:
     payload = fm.state.get("lead_payload")
     if not isinstance(payload, dict):
         return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
@@ -432,6 +454,8 @@ async def _submit_lead_reference(args: FlowArgs, fm: FlowManager) -> NodeResult:
     fm.state["script"] = script
     fm.state["keyterms"] = terms
     fm.state["lead_reference"] = cleaned
+    fm.state.pop("lead_rejected", None)
+    fm.state.pop("lead_rejected_at", None)
     try:
         await tune_stt(fm, terms, patient=False)
     except Exception as exc:
@@ -449,6 +473,8 @@ async def _submit_lead_reference(args: FlowArgs, fm: FlowManager) -> NodeResult:
 async def _judge(fm: FlowManager, args: FlowArgs, key: str, kind: str) -> str | NodeResult:
     """Try at most three candidates. One attempt per caller turn, not per candidate."""
     hearing = _consume_hearing(fm, kind)
+    if kind == "lead" and _settings(fm).lead_reference_length is None:
+        return await _begin_unknown_lead(fm, args, key, hearing)
     piece = _piece(fm, args, key, kind, hearing)
     if kind == "lead":
         held = _absorb_lead(fm, piece, hearing)
@@ -459,34 +485,10 @@ async def _judge(fm: FlowManager, args: FlowArgs, key: str, kind: str) -> str | 
             values = held
         else:
             values = _candidate_values(fm, args, key, kind, hearing)
+        values = retry_candidates(values, _rejected_if_recent(fm, time.monotonic()))
     else:
         values = _candidate_values(fm, args, key, kind, hearing)
-    if not values:
-        _log_ids(fm, kind, hearing, candidates=[])
-        return await _format_problem(fm, kind, "empty")
-    accepted: str | None = None
-    tried = 0
-    for value in values[:3]:
-        if _id_problem(value, kind) is not None:
-            continue
-        tried += 1
-        try:
-            payload = await _with_filler(fm, _validate(fm, kind, value))
-        except TPVUncertain:
-            return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
-        if _is_valid(payload):
-            accepted = value
-            if kind == "lead":
-                fm.state["lead_payload"] = payload
-            break
-    _log_ids(fm, kind, hearing, candidates=values, accepted=accepted)
-    if accepted is not None:
-        _cancel_lead_hold(fm)
-        return accepted
-    if tried == 0:
-        problem = _id_problem(values[0], kind) or "bad"
-        return await _format_problem(fm, kind, problem)
-    return await _reject(fm, key, _FIELD[kind], _again(kind))
+    return await _validate_candidates(fm, kind, key, hearing, values)
 
 
 def _consume_hearing(fm: FlowManager, kind: str) -> dict[str, Any] | None:
@@ -518,6 +520,185 @@ def _candidate_values(
             nova_late=bool(hearing.get("nova_late")),
         )
     ]
+
+
+async def _validate_candidates(
+    fm: FlowManager,
+    kind: str,
+    key: str,
+    hearing: dict[str, Any] | None,
+    values: list[str],
+) -> str | NodeResult:
+    if not values:
+        _log_ids(fm, kind, hearing, candidates=[])
+        return await _format_problem(fm, kind, "empty")
+    accepted: str | None = None
+    tried: list[str] = []
+    for value in values[:3]:
+        if _id_problem(value, kind) is not None:
+            continue
+        tried.append(value)
+        try:
+            payload = await _with_filler(fm, _validate(fm, kind, value))
+        except TPVUncertain:
+            return await _end(fm, UNCERTAIN_LINE, flag="tpv_uncertain")
+        if _is_valid(payload):
+            accepted = value
+            if kind == "lead":
+                fm.state["lead_payload"] = payload
+            break
+    _log_ids(fm, kind, hearing, candidates=values, accepted=accepted)
+    if accepted is not None:
+        _cancel_lead_hold(fm)
+        return accepted
+    if not tried:
+        problem = _id_problem(values[0], kind) or "bad"
+        return await _format_problem(fm, kind, problem)
+    if kind == "lead":
+        _remember_lead_rejection(fm, tried)
+    return await _reject(fm, key, _FIELD[kind], _again(kind))
+
+
+async def _begin_unknown_lead(
+    fm: FlowManager,
+    args: FlowArgs,
+    key: str,
+    hearing: dict[str, Any] | None,
+) -> NodeResult:
+    """Length unknown: always wait 1.2 s, and join speech that arrives in that window."""
+    continuing = bool(fm.state.get("lead_hold_token")) and bool(fm.state.get("lead_chunks"))
+    previous = _joined_best(fm.state.get("lead_chunks") or []) if continuing else ""
+    nova, flux, nova_c, flux_c = _recognizer_pair(fm, args, key, hearing, previous)
+    piece = nova if nova and (not flux or nova_c >= flux_c) else flux
+    if not piece:
+        if continuing:
+            return {"status": "holding"}, NO_RESPONSE
+        _log_ids(fm, "lead", hearing, candidates=[])
+        return await _format_problem(fm, "lead", "empty")
+    if not continuing:
+        fm.state["lead_chunks"] = []
+        fm.state["lead_turn_at"] = time.monotonic()
+    chunks = fm.state.setdefault("lead_chunks", [])
+    chunks.append({"nova": nova, "flux": flux, "nova_c": nova_c, "flux_c": flux_c})
+    _arm_lead_hold(fm, LEAD_CONTINUATION_S)
+    _log_ids(fm, "lead", hearing, candidates=[piece])
+    return {"status": "holding"}, NO_RESPONSE
+
+
+async def _validate_unknown_lead(
+    fm: FlowManager,
+    chunks: list[dict[str, Any]],
+    turn_at: object,
+) -> NodeResult:
+    arrived = turn_at if isinstance(turn_at, float) else None
+    values = retry_candidates(_chunk_values(chunks), _rejected_if_recent(fm, arrived))
+    judged = await _validate_candidates(fm, "lead", "lead_reference", None, values)
+    if not isinstance(judged, str):
+        return judged
+    return await _accept_lead(fm, judged)
+
+
+def _recognizer_pair(
+    fm: FlowManager,
+    args: FlowArgs,
+    key: str,
+    hearing: dict[str, Any] | None,
+    previous: str,
+) -> tuple[str, str, float, float]:
+    if hearing is None:
+        value = _transcript_or_argument(fm, args, key, "lead")
+        if previous:
+            value = continuation_piece(previous, value)
+        return value, "", 1.0, 0.0
+    nova = ""
+    if not hearing.get("nova_late"):
+        nova = normalize_spoken_id(str(hearing.get("nova_text") or ""), "lead")
+    flux = normalize_spoken_id(str(hearing.get("flux_text") or ""), "lead")
+    if previous:
+        nova = continuation_piece(previous, nova)
+        flux = continuation_piece(previous, flux)
+    return (
+        nova,
+        flux,
+        float(hearing.get("nova_confidence") or 0),
+        float(hearing.get("flux_confidence") or 0),
+    )
+
+
+def _chunk_values(chunks: list[dict[str, Any]]) -> list[str]:
+    if not chunks:
+        return []
+    parts = [_best_piece(chunk) for chunk in chunks]
+    primary = "".join(parts)
+    values = [primary] if primary else []
+    last = chunks[-1]
+    best = parts[-1]
+    other = last["flux"] if best == last["nova"] else last["nova"]
+    if other and other != best:
+        alternate = "".join([*parts[:-1], other])
+        if alternate and alternate not in values:
+            values.append(alternate)
+    return values
+
+
+def _joined_best(chunks: object) -> str:
+    if not isinstance(chunks, list):
+        return ""
+    return "".join(_best_piece(chunk) for chunk in chunks if isinstance(chunk, dict))
+
+
+def _best_piece(chunk: dict[str, Any]) -> str:
+    nova = str(chunk.get("nova") or "")
+    flux = str(chunk.get("flux") or "")
+    if nova and (not flux or float(chunk.get("nova_c") or 0) >= float(chunk.get("flux_c") or 0)):
+        return nova
+    return flux
+
+
+def _rejected_if_recent(fm: FlowManager, turn_at: float | None) -> str | None:
+    previous = fm.state.get("lead_rejected")
+    rejected_at = fm.state.get("lead_rejected_at")
+    if not isinstance(previous, str) or not previous or not isinstance(rejected_at, float):
+        return None
+    if turn_at is None or turn_at - rejected_at > LEAD_RETRY_JOIN_S:
+        return None
+    return previous
+
+
+def _remember_lead_rejection(fm: FlowManager, values: list[str]) -> None:
+    chosen = max(values, key=len, default="")
+    if not chosen:
+        return
+    fm.state["lead_rejected"] = chosen
+    fm.state["lead_rejected_at"] = time.monotonic()
+
+
+async def _surface_node(fm: FlowManager, result: NodeResult) -> None:
+    """Apply a timer result. A tool handler is not on the stack, so code must move the node."""
+    fm.state["lead_outcome"] = result
+    status, node = result
+    if node is None or node is NO_RESPONSE:
+        return
+    setter = getattr(fm, "set_node_from_config", None)
+    if callable(setter):
+        try:
+            await setter(node)
+            return
+        except Exception as exc:
+            _log(fm, "lead transition failed: {}", type(exc).__name__)
+    text = ""
+    actions = node.get("pre_actions", []) if isinstance(node, dict) else []
+    for action in actions:
+        if isinstance(action, dict) and action.get("type") in {"tts_say", "end_conversation"}:
+            spoken = action.get("text")
+            if isinstance(spoken, str):
+                text = spoken
+                break
+    if isinstance(status, dict) and status.get("status") == "ended":
+        await hang_up(fm, text or GENERIC_GOODBYE)
+        return
+    if text:
+        await _speak(fm, text)
 
 
 def _piece(
@@ -601,15 +782,16 @@ def _lead_buffer(fm: FlowManager) -> LeadBuffer:
     return buffer
 
 
-def _arm_lead_hold(fm: FlowManager) -> None:
+def _arm_lead_hold(fm: FlowManager, delay: float = LEAD_HOLD_S) -> None:
     _cancel_lead_hold(fm)
     token = object()
     fm.state["lead_hold_token"] = token
+    fm.state["lead_hold_delay"] = delay
 
     def fire() -> None:
         fm.state["lead_hold_task"] = asyncio.create_task(expire_lead_hold(fm, token))
 
-    fm.state["lead_hold_handle"] = asyncio.get_running_loop().call_later(LEAD_HOLD_S, fire)
+    fm.state["lead_hold_handle"] = asyncio.get_running_loop().call_later(delay, fire)
 
 
 def _cancel_lead_hold(fm: FlowManager) -> None:
@@ -617,15 +799,38 @@ def _cancel_lead_hold(fm: FlowManager) -> None:
     if handle is not None:
         handle.cancel()
     task = fm.state.get("lead_hold_task")
-    if task is not None and not task.done() and task is not asyncio.current_task():
+    if (
+        task is not None
+        and not task.done()
+        and task is not asyncio.current_task()
+        and not fm.state.get("lead_validating")
+    ):
         task.cancel()
     fm.state["lead_hold_handle"] = None
     fm.state["lead_hold_token"] = None
 
 
 async def expire_lead_hold(fm: FlowManager, token: object) -> None:
-    """After 1.5 s, a short lead either asks the caller to go on or is a format miss."""
+    """Validate an unknown-length lead, or finish a known-length short hold."""
     if fm.state.get("lead_hold_token") is not token or fm.state.get("ended"):
+        return
+    handle = fm.state.get("lead_hold_handle")
+    if handle is not None:
+        handle.cancel()
+    fm.state["lead_hold_token"] = None
+    fm.state["lead_hold_handle"] = None
+    if _settings(fm).lead_reference_length is None:
+        chunks = list(fm.state.get("lead_chunks") or [])
+        fm.state["lead_chunks"] = []
+        turn_at = fm.state.get("lead_turn_at")
+        if not chunks:
+            return
+        fm.state["lead_validating"] = True
+        try:
+            result = await _validate_unknown_lead(fm, chunks, turn_at)
+        finally:
+            fm.state["lead_validating"] = False
+        await _surface_node(fm, result)
         return
     buffer = _lead_buffer(fm)
     if not buffer.parts:
@@ -640,11 +845,7 @@ async def expire_lead_hold(fm: FlowManager, token: object) -> None:
         return
     buffer.parts = []
     buffer.kept = False
-    result = await _format_problem(fm, "lead", "short")
-    if isinstance(result, tuple) and result[0].get("status") == "ended":
-        await hang_up(fm, GENERIC_GOODBYE)
-        return
-    await _speak(fm, TOO_SHORT.format(field=FIELD_LEAD))
+    await _surface_node(fm, await _format_problem(fm, "lead", "short"))
 
 
 def _log_ids(
@@ -661,6 +862,7 @@ def _log_ids(
     fields: dict[str, Any] = {
         "candidates": candidates,
         "accepted": accepted,
+        **diagnostic_timings(fm),
     }
     if hearing is not None:
         fields.update(
@@ -671,6 +873,7 @@ def _log_ids(
             nova_word_confidence=hearing.get("nova_word_confidence") or [],
             flux_word_confidence=hearing.get("flux_word_confidence") or [],
             nova_finalize_ms=hearing.get("nova_finalize_ms"),
+            nova_final_present=hearing.get("nova_final_present"),
             nova_late=hearing.get("nova_late"),
         )
     log_rep_id_diagnostics(_settings(fm), stage=stage, **fields)
@@ -679,15 +882,19 @@ def _log_ids(
 async def _validate(fm: FlowManager, kind: str, value: str) -> Any:
     client_id = fm.state.get("client_id")
     agent_id = fm.state.get("agent_id")
-    if kind == "client":
-        return await _tpv(fm).validate_client(int(value))
-    if kind == "agent":
-        if not isinstance(client_id, int):
-            raise TPVUncertain("client id missing")
-        return await _tpv(fm).validate_agent(client_id, value)
-    if not isinstance(client_id, int) or not isinstance(agent_id, str):
-        raise TPVUncertain("lead context missing")
-    return await _tpv(fm).validate_lead(client_id, agent_id, value)
+    mark_tpv_start(fm)
+    try:
+        if kind == "client":
+            return await _tpv(fm).validate_client(int(value))
+        if kind == "agent":
+            if not isinstance(client_id, int):
+                raise TPVUncertain("client id missing")
+            return await _tpv(fm).validate_agent(client_id, value)
+        if not isinstance(client_id, int) or not isinstance(agent_id, str):
+            raise TPVUncertain("lead context missing")
+        return await _tpv(fm).validate_lead(client_id, agent_id, value)
+    finally:
+        mark_tpv_end(fm)
 
 
 def _is_valid(payload: object) -> bool:
@@ -902,7 +1109,7 @@ def _capture_node(
     return NodeConfig(
         name=name,
         task_messages=[{"role": "developer", "content": task}],
-        functions=[tool, _clarify_tool(), _hold_tool(), _end_tool()],
+        functions=_node_tools(name, tool),
         pre_actions=pre,
         respond_immediately=False,
         context_strategy=ContextStrategyConfig(strategy=ContextStrategy.RESET),
@@ -950,6 +1157,37 @@ def _end_node(text: str) -> NodeConfig:
         pre_actions=[{"type": "end_conversation", "text": text}],
         respond_immediately=False,
     )
+
+
+def _node_tools(name: str, tool: FlowsFunctionSchema) -> list[FlowsFunctionSchema]:
+    side = [_clarify_tool(), _hold_tool(), _end_tool()]
+    if name in _ID_NODES:
+        return side
+    return [tool, *side]
+
+
+async def _hold_rejected(fm: FlowManager, text: str) -> NodeResult:
+    """The model called hold_on, but the caller did not ask to wait."""
+    node = fm.state.get("capture_node")
+    kind = {
+        "opening": "client",
+        "client_id": "client",
+        "agent_id": "agent",
+        "lead_reference": "lead",
+    }.get(node if isinstance(node, str) else "")
+    if kind and should_take_fast_path(text):
+        handler = {
+            "client": submit_client_id,
+            "agent": submit_agent_id,
+            "lead": submit_lead_reference,
+        }[kind]
+        return await handler({}, fm)
+    if kind:
+        return await _format_problem(fm, kind, "empty")
+    pending = fm.state.get("pending_prompt")
+    if isinstance(pending, str) and pending:
+        await _speak(fm, pending)
+    return {"status": "reask"}, NO_RESPONSE
 
 
 def _client_tool() -> FlowsFunctionSchema:

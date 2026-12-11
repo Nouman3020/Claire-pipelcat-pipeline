@@ -169,6 +169,39 @@ async def test_close_stops_nova_when_the_call_ends() -> None:
     assert session.open is False
 
 
+@pytest.mark.asyncio
+async def test_recorded_v1_sequence_keeps_the_final_already_received() -> None:
+    import json
+    from pathlib import Path
+
+    from deepgram.listen.v1.types import ListenV1Results
+
+    from claire.runtime.nova_id import NovaCapture
+
+    raw = json.loads(
+        (Path(__file__).parents[1] / "fixtures" / "deepgram_nova_v1_sequence.json").read_text()
+    )
+    messages = [ListenV1Results.model_validate(item) for item in raw]
+    transport = _FakeTransport()
+    session = NovaIdSession(transport)
+    capture = NovaCapture(api_key="test-key")
+    capture.set_on_final(session._on_final)
+    await session.start("lead_reference")
+    await capture._on_message(messages[0])
+    await capture._on_message(messages[1])
+
+    async def flush() -> None:
+        await capture._on_message(messages[2])
+
+    transport.finalize = flush  # type: ignore[method-assign]
+    hearing = await session.finalize("lead")
+    assert hearing["nova_late"] is False
+    assert hearing["nova_final_present"] is True
+    assert hearing["nova_text"] == "one zero one"
+    assert hearing["nova_finalize_ms"] < 800
+    await session.stop()
+
+
 def test_id_diagnostics_are_off_by_default_and_never_in_the_customer_stage(
     capsys: pytest.CaptureFixture[str],
 ) -> None:

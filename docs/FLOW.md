@@ -13,20 +13,22 @@ Two stages on one call: **sales rep verification** (3 TPV checks), then **custom
 | Step | Claire says (code) | LLM job | Tool | Backend |
 | --- | --- | --- | --- | --- |
 | Opening | `OPENING_TEXT` + "May I have the Client ID, please?" (protected from barge-in) | do not speak | | |
-| Client ID | next question only after a valid check | call `submit_client_id`; do not speak | `submit_client_id(client_id)` | transcript-normalized digits; **validate-client** |
-| Agent ID | "Got it. And the Agent ID?" (acknowledgement rotates) | call `submit_agent_id`; do not speak | `submit_agent_id(agent_id)` | letters and digits; **validate-agent** |
-| Lead Reference | "Perfect, thanks. And the Lead Reference number?" | call `submit_lead_reference`; do not speak | `submit_lead_reference(lead_reference)` | **validate-lead**, then `load_lead()` preflight |
+| Client ID | next question only after a valid check | none if the turn is an ID; otherwise `clarify` / `hold_on` / `end_call_request` | code calls `submit_client_id` | transcript-normalized digits; **validate-client** |
+| Agent ID | "Got it. And the Agent ID?" (acknowledgement rotates) | none if the turn is an ID; otherwise `clarify` / `hold_on` / `end_call_request` | code calls `submit_agent_id` | letters and digits; **validate-agent** |
+| Lead Reference | "Perfect, thanks. And the Lead Reference number?" | none if the turn is an ID; otherwise `clarify` / `hold_on` / `end_call_request` | code calls `submit_lead_reference` | **validate-lead**, then `load_lead()` preflight |
 | Handover | "Perfect, that's all set. Please hand the phone to the customer. I'll wait." | wait; call `customer_ready`; do not speak | `customer_ready()` | wait up to `CUSTOMER_HANDOVER_WAIT_SECONDS` |
 
-There is no read-back. Flux remains the only turn authority. While an ID node is speaking its prompt, the same 8 kHz linear16 caller audio is also sent to Deepgram Nova-3 (`numerals`, `smart_format`). On Flux end of turn, code sends Nova Finalize and waits at most 800 ms. Up to three distinct normalized candidates (Nova final, Flux final, and for Agent ID one first-character alternate such as 8↔A) are ordered by mean word confidence. TPV360 is the judge: validate in that order and stop at the first `isValid: true`. Never more than three TPV calls per caller turn, and one `REP_MAX_ATTEMPTS` increment per turn, not per candidate. The LLM must not speak in these nodes; code speaks the acknowledgement and the next question only after `isValid: true`.
+There is no read-back. Flux remains the only turn authority. While an ID node is speaking its prompt, the same 8 kHz linear16 caller audio is also sent to Deepgram Nova-3 (`numerals`, `smart_format`). Nova's `is_final` results are kept as they arrive. On Flux end of turn, code sends Finalize only to flush the tail and waits at most 800 ms for that flush. Up to three distinct normalized candidates (Nova final, Flux final, and for Agent ID one first-character alternate such as 8↔A) are ordered by mean word confidence. TPV360 is the judge: validate in that order and stop at the first `isValid: true`. Never more than three TPV calls per caller turn, and one `REP_MAX_ATTEMPTS` increment per turn, not per candidate. An ID-shaped turn (no hold phrase, no question, and at least 60% of the remaining words are ID tokens) never runs the LLM. Code speaks the acknowledgement and the next question only after `isValid: true`.
 
 - `isValid: false` for every candidate -> "Sorry, I couldn't find that {field}. Could you say it again, a little slower?"; at most `REP_MAX_ATTEMPTS` per field, then goodbye (flag `failed_gate`).
-- Lead Reference only: if the value is shorter than `LEAD_REFERENCE_LENGTH` (when set) or below the 3-character minimum, hold 1.5 s and join the next piece. A short hold does not call TPV and does not count as an attempt. When the length is set and the pause expires still short, say "Go on." Client ID and Agent ID validate as soon as the turn ends.
+- Lead Reference, length unknown (`LEAD_REFERENCE_LENGTH` empty): always wait 1.2 s after Flux end of turn before validating. Speech inside that window is joined in order and the wait restarts. The wait does not call TPV and does not count as an attempt. Client ID and Agent ID still validate as soon as the turn ends.
+- Lead Reference retry: if the previous turn was rejected and the next turn starts within 4 s, try the new value first, then previous+new (plus the Nova/Flux variants of the new turn). Still at most 3 TPV calls, and the first `isValid: true` wins.
+- Lead Reference, length set: the 1.2 s wait does not apply. A value shorter than `LEAD_REFERENCE_LENGTH` or the 3-character minimum is held 1.5 s and joined. If that pause expires still short of the known length, say "Go on."
 - Shorter than the field minimum -> "Sorry, I didn't get the full {field}. Could you say it again slowly?" and no TPV call.
 - No usable ID -> "Sorry, could you say the {field} again?" and no TPV call. A format miss does not count toward `REP_MAX_ATTEMPTS`; three format misses on one field end the call (flag `rep_format_exhausted`).
 - `TPVUncertain` -> "I'm having trouble reaching the verification system. Please call back shortly." and end. Never resend.
 - Slow TPV call: filler "One moment." after `FILLER_AFTER_MS` (700 ms); "Still checking, thank you for waiting." at 4 s.
-- If an ID-node LLM run ends with no tool call, code submits the stored transcript itself so the caller is not left in silence.
+- If an ID-node LLM run ends with no tool call, code submits the stored transcript only when it is ID-shaped. Otherwise it repeats the question. No TPV call, and no silence.
 - Preflight failure -> "I'm unable to load this enrollment. Please contact support." and end (flag `script_preflight_failed`).
 - After a valid lead: set Deepgram keyterms from the enrollment values (names, street, city, email).
 
@@ -50,7 +52,7 @@ The engine (`claire/script/engine.py`, tested in `tests/acceptance/test_engine.p
 | `repeat_question` | always | none | `engine.repeat()` |
 | `end_call_request` | always | `reason` (asked_for_human, refuses_to_continue, wrong_person, other) | `engine.abort()`; outcome incomplete; flag |
 
-Rep stage tools: `submit_client_id`, `submit_agent_id`, `submit_lead_reference`, `customer_ready`, `end_call_request`. **9 tools in total; at most 5 visible at once.**
+Rep-stage ID nodes expose only `clarify`, `hold_on`, and `end_call_request`. Code calls `submit_client_id`, `submit_agent_id`, and `submit_lead_reference`; the model does not. Handover adds `customer_ready`. At most 4 tools are visible at once.
 
 ### Identity checks (local, no TPV call)
 

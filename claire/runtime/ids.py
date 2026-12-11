@@ -26,6 +26,8 @@ _DIGIT_WORDS = {
     "nine": "9",
 }
 _REPEAT = {"double": 2, "triple": 3}
+# Not an ID token, and not a filler for the 60% check ("the client id is 161" stays 50%).
+_SKIP = frozenset({"is"})
 _FILLERS = frozenset(
     {
         "its",
@@ -65,7 +67,7 @@ def normalize_spoken_id(text: str, kind: str) -> str:
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token in _FILLERS:
+        if token in _FILLERS or token in _SKIP:
             index += 1
             continue
         if token in _REPEAT:

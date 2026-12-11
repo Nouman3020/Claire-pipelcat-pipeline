@@ -59,13 +59,16 @@ from pipecat.workers.runner import WorkerRunner
 
 from claire.config import Settings
 from claire.observability import log_turn, log_voice
+from claire.runtime.id_fast import should_take_fast_path
 from claire.runtime.nova_id import (
     CALLER_SAMPLE_RATE,
+    KIND_FOR_NODE,
     DeepgramNovaTransport,
     NovaFinalizeGate,
     NovaIdSession,
     NovaIdTap,
 )
+from claire.runtime.turn_clock import mark_decision, mark_llm_end, mark_llm_start, turn_metrics
 
 # Twilio native rate. Serializer and pipeline both use it, so the resampler is a no-op.
 AUDIO_SAMPLE_RATE = CALLER_SAMPLE_RATE
@@ -215,15 +218,93 @@ class VoiceTrace(FrameProcessor):
 class LlmTrace(FrameProcessor):
     """Log an LLM run's node name, and tool names, with no arguments."""
 
-    def __init__(self, call_sid: str, node_name: Callable[[], str]) -> None:
+    def __init__(
+        self,
+        call_sid: str,
+        node_name: Callable[[], str],
+        flow_getter: Callable[[], FlowManager | None],
+    ) -> None:
         super().__init__()
         self._call_sid = call_sid
         self._node_name = node_name
+        self._flow_getter = flow_getter
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         note_llm_frame(self._call_sid, frame, self._node_name())
+        flow = self._flow_getter()
+        if flow is not None:
+            if isinstance(frame, (LLMContextFrame, LLMRunFrame)):
+                if not isinstance(frame, LLMContextFrame) or not frame.speculation:
+                    mark_llm_start(flow)
+            elif isinstance(frame, LLMFullResponseEndFrame):
+                mark_llm_end(flow)
         await self.push_frame(frame, direction)
+
+
+class IdFastPath(FrameProcessor):
+    """Submit an ID-shaped turn in code. The transcript never reaches the LLM."""
+
+    def __init__(self, flow_getter: Callable[[], FlowManager | None]) -> None:
+        super().__init__()
+        self._flow_getter = flow_getter
+
+    def _flow(self) -> FlowManager | None:
+        getter = self._flow_getter
+        return getter() if callable(getter) else getter
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if (
+            direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, TranscriptionFrame)
+            and frame.finalized
+        ):
+            flow = self._flow()
+            kind = _id_kind(flow)
+            if flow is not None and kind:
+                text = frame.text or ""
+                flow.state["last_transcript"] = text
+                mark_decision(flow)
+                if should_take_fast_path(text):
+                    flow.state["llm_skipped"] = True
+                    await _submit_fast(flow, kind)
+                    return
+                flow.state["llm_skipped"] = False
+        await self.push_frame(frame, direction)
+
+
+def _id_kind(flow: FlowManager | None) -> str:
+    if flow is None:
+        return ""
+    current = getattr(flow, "current_node", None)
+    node = current if isinstance(current, str) and current else ""
+    if not node and hasattr(flow, "state"):
+        stored = flow.state.get("capture_node")
+        node = stored if isinstance(stored, str) else ""
+    return KIND_FOR_NODE.get(node, "")
+
+
+async def _submit_fast(flow: FlowManager, kind: str) -> None:
+    from claire.runtime.rep_stage import (
+        _surface_node,
+        submit_agent_id,
+        submit_client_id,
+        submit_lead_reference,
+    )
+
+    handler = {
+        "client": submit_client_id,
+        "agent": submit_agent_id,
+        "lead": submit_lead_reference,
+    }[kind]
+    try:
+        result = await handler({}, flow)
+    except Exception as exc:
+        from claire.runtime.rep_stage import _handler_failed
+
+        result = await _handler_failed(flow, exc)
+    await _surface_node(flow, result)
 
 
 _CAPTURE_SPEECH = frozenset({"opening", "client_id", "agent_id", "lead_reference", "handover"})
@@ -283,19 +364,32 @@ class CaptureSpeechGate(FrameProcessor):
 class TurnLatency(FrameProcessor):
     """Log user-stop to first TTS audio. Never logs frame text."""
 
-    def __init__(self, call_sid: str) -> None:
+    def __init__(self, call_sid: str, flow_getter: Callable[[], FlowManager | None]) -> None:
         super().__init__()
         self._call_sid = call_sid
+        self._flow_getter = flow_getter
         self._stopped_at: float | None = None
+        self._logged = False
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, UserStoppedSpeakingFrame):
             self._stopped_at = time.monotonic()
-        elif isinstance(frame, TTSAudioRawFrame) and self._stopped_at is not None:
-            elapsed_ms = int((time.monotonic() - self._stopped_at) * 1000)
-            self._stopped_at = None
-            log_turn(self._call_sid, "rep", {"total_ms": elapsed_ms})
+            self._logged = False
+        elif isinstance(frame, TTSAudioRawFrame) and not self._logged:
+            flow = self._flow_getter()
+            stopped = self._stopped_at
+            if flow is not None:
+                clock = flow.state.get("turn_clock")
+                if isinstance(clock, dict) and isinstance(clock.get("stopped_at"), float):
+                    stopped = clock["stopped_at"]
+            if isinstance(stopped, float):
+                elapsed_ms = max(0, int((time.monotonic() - stopped) * 1000))
+                log_turn(self._call_sid, "rep", turn_metrics(flow, to_first_audio_ms=elapsed_ms))
+                self._logged = True
+                self._stopped_at = None
+                if flow is not None:
+                    flow.state.pop("turn_clock", None)
         await self.push_frame(frame, direction)
 
 
@@ -414,13 +508,14 @@ def build_runtime(
             NovaIdTap(nova),
             stt,
             NovaFinalizeGate(nova, lambda: current["flow"]),
+            IdFastPath(lambda: current["flow"]),
             VoiceTrace(call_sid),
             user_agg,
-            LlmTrace(call_sid, node_name),
+            LlmTrace(call_sid, node_name, lambda: current["flow"]),
             llm,
             CaptureSpeechGate(lambda: current["flow"]),
             tts,
-            TurnLatency(call_sid),
+            TurnLatency(call_sid, lambda: current["flow"]),
             transport.output(),
             assistant_agg,
         ]
@@ -462,8 +557,9 @@ def build_runtime(
     @user_agg.event_handler("on_user_turn_stopped")
     async def on_turn_stopped(_aggregator: object, _strategy: object, message: object) -> None:
         content = getattr(message, "content", None)
-        # Store the caller's words for the submit handler. Never log them.
-        flow.state["last_transcript"] = content if isinstance(content, str) else ""
+        # An empty timeout must not wipe the transcript the fast path already stored.
+        if isinstance(content, str) and content:
+            flow.state["last_transcript"] = content
         log_voice(
             call_sid,
             "user_turn_completed",
