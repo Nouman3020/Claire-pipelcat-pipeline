@@ -317,8 +317,9 @@ class NovaFinalizeGate(FrameProcessor):
             and self._session.open
         ):
             flow = self._flow() if callable(self._flow) else self._flow
-            node = getattr(flow, "current_node", None) if flow is not None else None
-            kind = KIND_FOR_NODE.get(node or "")
+            from claire.runtime.node_ref import current_node
+
+            kind = KIND_FOR_NODE.get(current_node(flow) if flow is not None else "")
             if kind:
                 if flow is not None and hasattr(flow, "state"):
                     from claire.runtime.turn_clock import mark_user_stopped

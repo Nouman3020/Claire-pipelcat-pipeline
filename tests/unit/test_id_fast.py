@@ -8,8 +8,8 @@ from pipecat.frames.frames import TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection
 
 from claire.runtime.id_fast import id_token_share, should_take_fast_path
-from claire.runtime.pipeline import IdFastPath
-from claire.runtime.rep_stage import HOLD_LINE, clarify, hold_on
+from claire.runtime.pipeline import FastPathGate, IdFastPath
+from claire.runtime.rep_stage import HOLD_LINE, REPEAT_FALLBACK, clarify, hold_on
 from tests.unit.test_rep_stage import (
     ASK_CLIENT,
     FakeTPV,
@@ -30,7 +30,12 @@ def test_fast_path_examples() -> None:
 
 
 async def _drive(fm: object, text: str) -> list[object]:
+    """Push the transcript, then drop the LLM frame and wait for the fast-path task."""
+    from pipecat.frames.frames import LLMContextFrame
+    from pipecat.processors.aggregators.llm_context import LLMContext
+
     path = IdFastPath(lambda: fm)
+    gate = FastPathGate(lambda: fm)
     pushed: list[object] = []
 
     async def push(frame: object, direction: FrameDirection) -> None:
@@ -38,10 +43,14 @@ async def _drive(fm: object, text: str) -> list[object]:
         pushed.append(frame)
 
     path.push_frame = push  # type: ignore[method-assign]
-    await path.process_frame(
-        TranscriptionFrame(text=text, user_id="", timestamp="t", finalized=True),
-        FrameDirection.DOWNSTREAM,
-    )
+    gate.push_frame = push  # type: ignore[method-assign]
+    frame = TranscriptionFrame(text=text, user_id="", timestamp="t", finalized=True)
+    await path.process_frame(frame, FrameDirection.DOWNSTREAM)
+    if getattr(fm, "state", {}).get("suppress_llm"):
+        await gate.process_frame(LLMContextFrame(LLMContext()), FrameDirection.DOWNSTREAM)
+        tasks = list(fm.state.get("fast_tasks") or [])
+        if tasks:
+            await tasks[0]
     return pushed
 
 
@@ -57,7 +66,8 @@ async def test_id_turn_makes_no_llm_call() -> None:
 
     fm.set_node_from_config = setter
     pushed = await _drive(fm, "it's one six one")
-    assert pushed == []
+    assert pushed
+    assert not any(type(frame).__name__ == "LLMContextFrame" for frame in pushed)
     assert tpv.calls == [("client", 161)]
     assert fm.state["llm_skipped"] is True
     node = seen["node"]
@@ -77,7 +87,7 @@ async def test_agent_id_phrase_uses_the_fast_path() -> None:
 
     fm.set_node_from_config = setter
     pushed = await _drive(fm, "my agent ID is A one three zero nine")
-    assert pushed == []
+    assert pushed
     assert tpv.calls == [("agent", 161, "A1309")]
     assert isinstance(seen["node"], dict)
 
@@ -107,14 +117,17 @@ async def test_question_reaches_clarify_and_does_not_call_tpv() -> None:
     assert len(pushed) == 1
     result, node = await clarify({}, fm)
     assert node is None
-    assert "why_ids" in result["facts"]
+    assert result == {"status": "repeated"}
+    assert REPEAT_FALLBACK in _queued_text(fm)
+    assert ASK_CLIENT in _queued_text(fm)
     assert tpv.calls == []
 
 
 @pytest.mark.asyncio
 async def test_hold_on_without_a_phrase_does_not_hold() -> None:
     tpv = FakeTPV([])
-    fm = _flow(tpv, last_transcript="hello there", capture_node="client_id")
+    fm = _flow(tpv, last_transcript="hello there")
+    fm.current_node = "client_id"
     result, node = await hold_on({}, fm)
     assert result["status"] != "holding"
     assert tpv.calls == []
@@ -127,7 +140,7 @@ async def test_lead_fast_path_waits_out_the_continuation_window() -> None:
     fm = _flow(tpv, client_id=161, agent_id="AB1")
     fm.current_node = "lead_reference"
     pushed = await _drive(fm, "one zero one zero zero zero zero zero zero zero two two two")
-    assert pushed == []
+    assert pushed
     assert tpv.calls == []
     assert fm.state.get("lead_hold_token") is not None
     await _release_lead(fm)

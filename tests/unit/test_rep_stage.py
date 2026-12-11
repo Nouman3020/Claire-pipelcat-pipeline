@@ -516,7 +516,7 @@ async def test_clarify_uses_opening_text_for_the_recording_fact() -> None:
     assert "recording" in clarify_facts(recorded)
     fm = _flow(FakeTPV([]), quiet)
     fm.state["pending_prompt"] = ASK_CLIENT
-    result, node = await clarify({}, fm)
+    result, node = await clarify({"question": "who is this"}, fm)
     assert node is None
     assert result["facts"]["who"].startswith("Claire is")
     spoken = [call.args[0].text for call in fm.state["worker"].queue_frame.await_args_list]

@@ -59,6 +59,9 @@ async def close_call(
 
 async def close_from_flow(fm: Any, *, flag: str | None) -> bool:
     """Close using the objects the media path stored on the flow."""
+    from claire.runtime.turn_guard import cancel_call_tasks
+
+    await cancel_call_tasks(fm)
     await _stop_side_channels(fm)
     call_sid = fm.state.get("call_sid")
     calls = fm.state.get("calls")

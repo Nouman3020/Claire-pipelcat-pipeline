@@ -39,6 +39,7 @@ from claire.runtime.id_candidates import (
 )
 from claire.runtime.id_fast import contains_hold_phrase, should_take_fast_path
 from claire.runtime.ids import MAX_ID_LENGTH, MIN_ID_LENGTH, normalize_spoken_id
+from claire.runtime.node_ref import current_node
 from claire.runtime.nova_id import arm_nova, disarm_nova
 from claire.runtime.pipeline import PATIENT_EOT
 from claire.runtime.turn_clock import diagnostic_timings, mark_tpv_end, mark_tpv_start
@@ -68,6 +69,7 @@ _ID_NODES = frozenset({"opening", "client_id", "agent_id", "lead_reference"})
 _KIND_NODE = {"client": "client_id", "agent": "agent_id", "lead": "lead_reference"}
 NOT_HEARD = "Sorry, I didn't catch that {field}. Could you repeat it?"
 NOT_CAUGHT = "Sorry, could you say the {field} again?"
+REPEAT_FALLBACK = "Sorry, let me repeat that."
 TOO_SHORT = "Sorry, I didn't get the full {field}. Could you say it again slowly?"
 UNCERTAIN_LINE = "I'm having trouble reaching the verification system. Please call back shortly."
 PREFLIGHT_LINE = "I'm unable to load this enrollment. Please contact support."
@@ -216,7 +218,10 @@ async def recover_capture_silence(fm: FlowManager, node: str) -> None:
 
     Code submits the stored transcript itself. Handover is not an ID field.
     """
-    found = _ID_RECOVER.get(node)
+    from claire.runtime.turn_guard import arm_silence_watchdog
+
+    arm_silence_watchdog(fm)
+    found = _ID_RECOVER.get(current_node(fm) or node)
     if found is None or fm.state.get("ended") or fm.state.get("closed"):
         return
     _, handler = found
@@ -237,13 +242,11 @@ async def recover_capture_silence(fm: FlowManager, node: str) -> None:
         return
     if next_node is None or next_node is NO_RESPONSE:
         return
-    setter = getattr(fm, "set_node_from_config", None)
-    if callable(setter):
-        try:
-            await setter(next_node)
+    try:
+        if await move_to(fm, next_node):
             return
-        except Exception as exc:
-            _log(fm, "capture recover transition failed: {}", type(exc).__name__)
+    except Exception as exc:
+        _log(fm, "capture recover transition failed: {}", type(exc).__name__)
     text = ""
     actions = next_node.get("pre_actions", []) if isinstance(next_node, dict) else []
     for action in actions:
@@ -268,12 +271,23 @@ async def customer_ready(args: FlowArgs, fm: FlowManager) -> NodeResult:
 
 
 async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:
-    """Speak one fixed fact, then repeat the pending question. The model does not speak."""
-    del args
+    """Speak one fixed fact, then repeat the pending question. The model does not speak.
+
+    Empty arguments still speak. Silence is not an answer.
+    """
+    from claire.runtime.turn_guard import arm_silence_watchdog
+
+    arm_silence_watchdog(fm)
+    question = args.get("question") if isinstance(args, dict) else None
+    pending = node_question(fm)
+    if not isinstance(question, str) or not question.strip():
+        await _speak(fm, REPEAT_FALLBACK)
+        if pending:
+            await _speak(fm, pending)
+        return {"status": "repeated"}, None
     facts = clarify_facts(_settings(fm))
     await _speak(fm, facts["why_ids"])
-    pending = fm.state.get("pending_prompt")
-    if isinstance(pending, str) and pending:
+    if pending:
         await _speak(fm, pending)
     return {"facts": facts}, None
 
@@ -285,6 +299,9 @@ async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:
     the turn is ID input, or the pending question is repeated.
     """
     del args
+    from claire.runtime.turn_guard import arm_silence_watchdog
+
+    arm_silence_watchdog(fm)
     transcript = fm.state.get("last_transcript")
     text = transcript if isinstance(transcript, str) else ""
     if not contains_hold_phrase(text):
@@ -679,13 +696,13 @@ async def _surface_node(fm: FlowManager, result: NodeResult) -> None:
     status, node = result
     if node is None or node is NO_RESPONSE:
         return
-    setter = getattr(fm, "set_node_from_config", None)
-    if callable(setter):
-        try:
-            await setter(node)
-            return
-        except Exception as exc:
-            _log(fm, "lead transition failed: {}", type(exc).__name__)
+    try:
+        moved = await move_to(fm, node)
+    except Exception as exc:
+        _log(fm, "lead transition failed: {}", type(exc).__name__)
+        moved = False
+    if moved:
+        return
     text = ""
     actions = node.get("pre_actions", []) if isinstance(node, dict) else []
     for action in actions:
@@ -856,9 +873,7 @@ def _log_ids(
     candidates: list[str],
     accepted: str | None = None,
 ) -> None:
-    stage = fm.state.get("capture_node")
-    if not isinstance(stage, str):
-        stage = _KIND_NODE[kind]
+    stage = current_node(fm) or _KIND_NODE[kind]
     fields: dict[str, Any] = {
         "candidates": candidates,
         "accepted": accepted,
@@ -1144,9 +1159,6 @@ async def remember_prompt(action: dict[str, Any], fm: FlowManager) -> None:
     text = action.get("text")
     if isinstance(text, str):
         fm.state["pending_prompt"] = text
-    node = action.get("node")
-    if isinstance(node, str):
-        fm.state["capture_node"] = node
 
 
 def _end_node(text: str) -> NodeConfig:
@@ -1159,6 +1171,29 @@ def _end_node(text: str) -> NodeConfig:
     )
 
 
+def node_question(fm: FlowManager) -> str:
+    """The question the caller is waiting on. The pending line is that question."""
+    pending = fm.state.get("pending_prompt")
+    if isinstance(pending, str) and pending:
+        return pending
+    return {
+        "opening": ASK_CLIENT,
+        "client_id": ASK_CLIENT,
+        "agent_id": ASK_AGENT,
+        "lead_reference": ASK_LEAD,
+        "handover": HANDOVER_LINE,
+    }.get(current_node(fm), "")
+
+
+async def move_to(fm: FlowManager, node: NodeConfig) -> bool:
+    """Every transition goes through FlowManager. Its current node is the record."""
+    setter = getattr(fm, "set_node_from_config", None)
+    if not callable(setter):
+        return False
+    await setter(node)
+    return True
+
+
 def _node_tools(name: str, tool: FlowsFunctionSchema) -> list[FlowsFunctionSchema]:
     side = [_clarify_tool(), _hold_tool(), _end_tool()]
     if name in _ID_NODES:
@@ -1168,13 +1203,12 @@ def _node_tools(name: str, tool: FlowsFunctionSchema) -> list[FlowsFunctionSchem
 
 async def _hold_rejected(fm: FlowManager, text: str) -> NodeResult:
     """The model called hold_on, but the caller did not ask to wait."""
-    node = fm.state.get("capture_node")
     kind = {
         "opening": "client",
         "client_id": "client",
         "agent_id": "agent",
         "lead_reference": "lead",
-    }.get(node if isinstance(node, str) else "")
+    }.get(current_node(fm))
     if kind and should_take_fast_path(text):
         handler = {
             "client": submit_client_id,
