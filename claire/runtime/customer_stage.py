@@ -579,6 +579,9 @@ def _alternates(
         if text is nova:
             reading.update(_digit_reading(kind, text))
         reading = {key: value for key, value in reading.items() if value}
+        if kind is IdentityKind.ADDRESS and reading:
+            # Street and ZIP from the raw text; state, city... as the model heard them.
+            reading = {**primary, **reading}
         if reading and reading != primary and reading not in readings:
             readings.append(reading)
     return readings

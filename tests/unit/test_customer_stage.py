@@ -159,3 +159,23 @@ def test_a_date_of_birth_said_as_a_date_still_matches() -> None:
 
     reading = primary_reading(IdentityKind.DOB, Expect.VALUE, {}, "January 15, 1980.")
     assert match_dob("1980-01-15", reading["dob"])
+
+
+def test_the_raw_address_reading_keeps_the_parts_only_the_model_heard() -> None:
+    """The model may leave a place name out of `street`; the raw reading supplies it and the
+    model's state and city stay, so the answer can match in one turn."""
+    from claire.runtime.customer_stage import _alternates
+
+    text = "Lakeview Harvest Fair, Fairtown, Ohio 43001."
+    primary = primary_reading(
+        IdentityKind.ADDRESS, Expect.VALUE, {"city": "Fairtown", "state": "Ohio"}, text
+    )
+    readings = _alternates(IdentityKind.ADDRESS, Expect.VALUE, primary, text, "")
+    assert readings == [
+        {
+            "city": "Fairtown",
+            "state": "Ohio",
+            "street": "Lakeview Harvest Fair, Fairtown, Ohio",
+            "zip": "43001",
+        }
+    ]

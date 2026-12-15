@@ -99,3 +99,39 @@ def test_record_with_a_house_number_still_requires_it():
     heard = Address(street="Main Street", state="IL", zip="62701")
     check = check_address(record, heard)
     assert check.status == AddressStatus.NEED_MORE and check.missing == ["street"]
+
+
+# ----------------------------------------------- how people actually say the street
+
+VENUE = address_from_parts(
+    {
+        "service_address_1": "Lakeview Harvest Fair",
+        "service_city": "Fairtown",
+        "service_state": "Ohio",
+        "service_zipcode": "43001",
+    }
+)
+
+
+def _street(record: Address, street: str, state: str, zip_: str) -> AddressStatus:
+    return check_address(record, Address(street=street, state=state, zip=zip_)).status
+
+
+def test_lead_in_words_before_the_street_are_ignored():
+    for said in ("it's 123 Main Street", "My address is 123 Main St.", "um, it is 123 Main St"):
+        assert _street(RECORD, said, "IL", "62701") == AddressStatus.MATCH, said
+
+
+def test_a_named_place_is_found_inside_a_longer_answer():
+    """Record street with no house number (a venue): the name inside a longer answer is a match."""
+    for said in (
+        "the Lakeview Harvest Fair grounds",
+        "Lakeview Harvest Fair, Fairtown, Ohio",
+        "it's at the Lakeview Harvest Fare",  # one word misheard on the line
+    ):
+        assert _street(VENUE, said, "OH", "43001") == AddressStatus.MATCH, said
+
+
+def test_a_different_named_place_is_still_a_mismatch():
+    for said in ("Riverside Spring Fair", "Lakeview Mall", "the harvest fair"):
+        assert _street(VENUE, said, "OH", "43001") == AddressStatus.MISMATCH, said
