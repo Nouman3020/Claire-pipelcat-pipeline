@@ -14,31 +14,51 @@ Read this at the start of every session, after `CLAUDE.md`. Update the "Current 
 | 4 | FastAPI server, Twilio webhooks (signature + AccountSid checks), media token, drain | done |
 | 5 | Rep stage: Client ID -> Agent ID -> Lead Reference, live-tested and robust | done (on `main`) |
 | core | Natural customer stage (varied acks, hold, asides) + `Turn.alternates` | done |
-| 6 | **Customer stage**: run the TPV360 script with the customer, finalize | **in progress** |
+| 6 | **Customer stage**: run the TPV360 script with the customer, finalize | code done, live test pending |
 | 7 | Latency tuning | not started |
 | 8 | Scenario tests (hang-ups, silence, noise, corrections) | not started |
 | 9 | Deploy to a server (Caddy HTTPS, prod `.env`, status-callback setup) | not started |
 
-Branch: `phase-6-customer-stage`. Last commits: `core: alternate readings for customer identity
-checks`, then `phase 6 wip: partial customer stage (copilot stopped midway)`.
+Branch: `phase-6-customer-stage`. Phase 6 code is complete and the suite is green (392 tests,
+ruff clean). Not yet live-tested.
 
-The wip commit (written by an earlier assistant that stopped midway) added
-`claire/runtime/customer_stage.py` and `claire/runtime/lifecycle.py` and edited `close.py`,
-`nova_id.py`, `pipeline.py`, `rep_stage.py`, `turn_guard.py`, `tpv/client.py`. Not yet done: wiring
-in `claire/runtime/call.py`, and all Phase 6 tests. It may not pass the test suite yet. Review it,
-keep what is right, fix what is not. Do not start over without a reason.
+What Phase 6 now does (review of the Copilot wip done 15 Dec; kept what was right, fixed the rest):
+- `customer_ready` starts `CustomerEngine`; every `Step` becomes one Flows node that speaks
+  `step.say` word for word (`customer_stage.py`). LLM text is dropped in every `customer_*` node.
+- Yes/no fast path (no LLM). Nova stays open on value/spelling steps; Nova and the raw transcript
+  go in as `Turn.alternates`. Digit fields (phone, account, ZIP, DOB) come only from the
+  transcript; name/email/street keep the model's clean reading (`primary_reading`).
+- **Single close path**: finalize (save-answers, verification) runs INSIDE `close_call`, after
+  `claim_finalize`, in one shielded task (`close_from_flow`). A hang-up during the closing waits
+  for that task and never writes twice; the runner is cancelled only after the writes.
+  `media_closed()` in `call.py` is the hang-up entry point.
+- Edit-tag: receipt key hashes the value; any error (not only `TPVUncertain`) fails closed and
+  is never resent. `hold_on` needs a hold phrase. Status flags: `disposition_unresolved`,
+  `commit_failed`, `verification_failed`.
+- Bugs the new end-to-end tests found and that are fixed: the speech gate missed tool calls when
+  `FunctionCallsStartedFrame` (a system frame) overtook the response start, and spoke "Sorry, let
+  me repeat that" over handled turns (timing-dependent, rep stage too); `cancel_call_tasks` could
+  cancel the task ending the call (goodbye lost); spoken ZIPs ("six two seven zero one") were
+  missed; saved keys were read from a test-only attribute.
+- Tests: `tests/unit/test_customer_call.py` drives the real script through real Pipecat objects
+  (`customer_call_harness.py`: only the LLM's tool choice, Nova text, TPV360, Redis and TTS are
+  fake): happy path (16 saves in order, one verification, one disconnected 279), zero-LLM yes,
+  Nova fixing a dropped account digit, email correction, decline 281, hang-up mid-script, hang-up
+  during finalize, edit-tag failure, hold rules, end-call request.
+
+Watch in the live test: the rep-stage empty `clarify` fallback returns `None` (runs the LLM once
+more); the customer stage returns `NO_RESPONSE`. If the rep stage ever repeats itself twice, make
+it the same.
 
 ## Next steps
 
-1. Review the wip against the Phase 6 requirements below. Run the test suite and fix what fails.
-2. Finish the wiring and write the Phase 6 tests (list below), test-first where possible.
-3. Green suite -> commit.
-4. Live test: `docker compose --profile dev up -d --build claire`. The user calls the Twilio number
-   and does the rep stage (161 / A1309 / 1010000000222), then answers as the customer (the
-   fixture persona is fake; on newdev the real test lead's details apply). Read the logs yourself
-   (command in CLAUDE.md), fix, repeat.
-5. When a full call verifies end to end (answers saved, verification sent, one disconnected with
-   disposition 279), merge Phase 6 to `main`. Then Phase 7.
+1. Live test (user): `docker compose --profile dev up -d --build claire`, call the Twilio number,
+   rep stage 161 / A1309 / 1010000000222, then answer as the customer with the real test lead's
+   details on newdev. Read the logs (command in CLAUDE.md). Check: answers saved, verification
+   sent, exactly one disconnected with disposition 279, closing spoken.
+2. Also try live: one "no" (decline 281), one hang-up mid-script, one email correction.
+3. When a full call verifies end to end, merge Phase 6 to `main`. Then Phase 9 (deploy to the
+   AWS Ubuntu server); Phase 7 latency tuning can run on the server.
 
 ## Phase 6 requirements (approved)
 

@@ -19,3 +19,4 @@
 | 15 | Is Agent ID case-sensitive? Test the capture with `--agent A1309` | You | none | sent as given, uppercase in read-back |
 | 16 | Transcripts: should we keep call transcripts, where, and for how long? Default: off | Compliance | none | off |
 | 17 | Can validate-client return the client's agent list, so Claire can match spoken Agent IDs against known IDs? No fixed ID formats. | TPV360 | none | confidence-guided swaps; no fixed format |
+| 18 | A date of birth said as eight digits is read as MM DD YYYY (US). Any callers outside the US? | You | none | MM DD YYYY |
