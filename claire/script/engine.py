@@ -55,7 +55,10 @@ class EngineSettings(BaseModel):
     name_threshold: float = 0.85  # TPV360_NAME_CONFIRMATION_THRESHOLD
     max_unclear: int = 3  # TPV360_IDENTITY_MAX_UNCLEAR
     correction_max_attempts: int = 3  # TPV360_IDENTITY_MAX_ATTEMPTS
-    mismatch_reasks: int = 1  # re-asks after an identity mismatch before the negative path
+    identity_max_tries: int = 3  # TPV360_IDENTITY_MAX_TRIES: wrong answers before the negative path
+    # Identity kinds Claire may offer to update (TPV360_EDITABLE_IDENTITIES). None: every field
+    # the script marks editable. A kind left out is checked like a non-editable field.
+    editable_kinds: frozenset[IdentityKind] | None = None
     max_turns_per_question: int = 10
     address_required: tuple[str, ...] = ("street", "state", "zip")
     introduction: str = ""  # TPV360_CUSTOMER_INTRODUCTION
@@ -92,6 +95,8 @@ class CustomerEngine:
         self._i = -1
         self._started = False
         self._new_flags: list[str] = []
+        self._customer_tags = loader.customer_tags(script)
+        self._verified: set[IdentityKind] = set()  # details the caller confirmed on this call
         self._reset_question()
 
     # ------------------------------------------------------------ public API
@@ -116,6 +121,11 @@ class CustomerEngine:
         if self._phase == Phase.ASK and self.current_question.qtype == QuestionType.OPEN_ENDED:
             return Expect.VALUE
         return Expect.YES_NO
+
+    def withheld_tags(self) -> set[str]:
+        """Customer details not yet verified on this call. Statements and closings never say
+        them (no name in the greeting before the caller has given and confirmed it)."""
+        return {tag for tag, kind in self._customer_tags.items() if kind not in self._verified}
 
     def start(self) -> Step:
         if self._started:
@@ -265,7 +275,7 @@ class CustomerEngine:
                 return self._positive(q)
             if t.intent == Intent.NO:
                 return self._negative(q, candidate=self._candidate_from(q, t))
-            if t.intent == Intent.VALUE and q.is_editable:
+            if t.intent == Intent.VALUE and self._can_edit(q):
                 cand = self._candidate_from(q, t)
                 if cand and self._same_as_record(q, cand):
                     return self._positive(q)
@@ -300,7 +310,8 @@ class CustomerEngine:
             if res.verdict == NameVerdict.MATCH:
                 return self._positive(q)
             if res.verdict == NameVerdict.INCOMPLETE:
-                return self._mismatch_reask(q, P.ASK_FULL_NAME, heard)
+                return self._ask(P.ASK_FULL_NAME)  # not wrong, only partial: not a try
+            self._mismatches += 1
             self._spell_target = " ".join(res.weak)
             words = record.split()
             if len(res.weak) > 1 or len(words) == 1:
@@ -309,13 +320,16 @@ class CustomerEngine:
                 part = "first name"
             else:
                 part = "last name"
+            self._spell_part = part
             self._phase = Phase.SPELL
             return self._ask(P.ASK_SPELL.format(part=part))
         record = self._record_tag(q).value
         if kind == IdentityKind.EMAIL:
             if match_email(record, heard):
                 return self._positive(q)
+            self._mismatches += 1
             self._spell_target = record
+            self._spell_part = "email address"
             self._phase = Phase.SPELL
             return self._ask(P.ASK_SPELL.format(part="email address"))
         checks = {
@@ -325,7 +339,13 @@ class CustomerEngine:
         }
         if checks[kind](record, heard):
             return self._positive(q)
-        return self._mismatch_reask(q, P.REPEAT_VALUE.format(label=REPEAT_LABELS[kind]), heard)
+        label = REPEAT_LABELS[kind]
+        return self._mismatch_reask(
+            q,
+            P.REPEAT_VALUE.format(label=label),
+            heard,
+            again=P.REPEAT_VALUE_SLOW.format(label=label),
+        )
 
     def _on_spell(self, q: Question, t: Turn) -> Step:
         spelled = (
@@ -336,10 +356,19 @@ class CustomerEngine:
         if q.identity == IdentityKind.EMAIL:
             if normalize_email(spelled) == normalize_email(self._spell_target):
                 return self._positive(q)
-            return self._negative(q, candidate=normalize_email(spelled), flag="email_mismatch")
+            if self._can_edit(q):  # a different email: offer the update (read back, permission)
+                return self._negative(q, candidate=normalize_email(spelled), flag="email_mismatch")
+            return self._spell_again(q, flag="email_mismatch")
         if match_spelled(self._spell_target, spelled):
             return self._positive(q)
-        return self._negative(q, flag="name_mismatch")
+        return self._spell_again(q, flag="name_mismatch")
+
+    def _spell_again(self, q: Question, flag: str) -> Step:
+        """A wrong spelling is one more try. After the last one, the negative path."""
+        self._mismatches += 1
+        if self._mismatches >= self.s.identity_max_tries:
+            return self._negative(q, flag=flag)
+        return self._ask(P.ASK_SPELL_AGAIN.format(part=self._spell_part))
 
     def _on_address(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.NO:
@@ -358,12 +387,13 @@ class CustomerEngine:
             words = [P.PART_WORDS[p] for p in check.missing]
             return self._ask(P.ADDRESS_ASK_MISSING.format(parts=P.list_words(words)))
         self._mismatches += 1
-        if self._mismatches > self.s.mismatch_reasks:
+        if self._mismatches >= self.s.identity_max_tries:
             cand = self._address_candidate(q, self._heard_all.heard)
             return self._negative(q, candidate=cand, flag="address_mismatch")
         self._slots.clear(check.mismatched)
-        words = [P.PART_WORDS[p] for p in check.mismatched]
-        return self._ask(P.ADDRESS_REPEAT.format(parts=P.list_words(words)))
+        words = P.list_words([P.PART_WORDS[p] for p in check.mismatched])
+        again = P.ADDRESS_REPEAT if self._mismatches == 1 else P.ADDRESS_REPEAT_SLOW
+        return self._ask(again.format(parts=words))
 
     def _on_offer(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.YES:
@@ -432,7 +462,7 @@ class CustomerEngine:
         """The four is_editable x continue_on_negative cases (handover 6.3)."""
         if flag:
             self._flag(f"{flag}:{q.key}")
-        if not q.is_editable or self._field(q) is None:
+        if not self._can_edit(q):
             return self._negative_final(q)
         if candidate:
             return self._readback(q, candidate)
@@ -453,6 +483,9 @@ class CustomerEngine:
         return self._done(P.HOLD_DECLINE)
 
     def _positive(self, q: Question, prefix: str | None = None) -> Step:
+        kind = q.identity or (self._edit_kind(q) if q.editable_fields else None)
+        if kind is not None:
+            self._verified.add(kind)
         self._stage(q, positive=True)
         return self._advance([prefix or self._ack(positive=True)])
 
@@ -473,11 +506,12 @@ class CustomerEngine:
         prefix = P.REASK_YES_NO if self.expect == Expect.YES_NO else P.REASK_VALUE
         return self._step(P.join(prefix, self._last_say))
 
-    def _mismatch_reask(self, q: Question, say: str, heard: str) -> Step:
+    def _mismatch_reask(self, q: Question, say: str, heard: str, again: str = "") -> Step:
+        """`identity_max_tries` wrong answers in all; the second re-ask may be worded slower."""
         self._mismatches += 1
-        if self._mismatches > self.s.mismatch_reasks:
+        if self._mismatches >= self.s.identity_max_tries:
             return self._negative(q, candidate=self._normalise(q, heard), flag="identity_mismatch")
-        return self._ask(say)
+        return self._ask(again if again and self._mismatches > 1 else say)
 
     # ------------------------------------------------------------ helpers
     def _reset_question(self) -> None:
@@ -490,6 +524,7 @@ class CustomerEngine:
         self._cand_address: Address | None = None
         self._changes: dict[str, str] = {}
         self._spell_target = ""
+        self._spell_part = ""
         self._asides = 0
         self._slots = AddressSlots()
         self._heard_all = AddressSlots()
@@ -523,10 +558,11 @@ class CustomerEngine:
             q = self.script.questions[self._i]
             if not loader.eligible(q, self.outcomes):
                 continue
-            text = loader.render(self.script, q.spoken, q.lead_id)
             if q.qtype == QuestionType.STATEMENT:
-                parts.append(for_speech(text))
+                said = loader.render(self.script, q.spoken, q.lead_id, self.withheld_tags())
+                parts.append(for_speech(said))
                 continue
+            text = loader.render(self.script, q.spoken, q.lead_id)
             self._asked_text = text  # saved with the answer (rendered, hint removed)
             self._last_say = for_speech(text)
             return self._step(P.join(*parts, self._last_say))
@@ -581,6 +617,13 @@ class CustomerEngine:
                     return f
         return q.editable_fields[0]
 
+    def _can_edit(self, q: Question) -> bool:
+        """The script marks the field editable, and the policy allows updating this kind."""
+        if not q.is_editable or self._field(q) is None:
+            return False
+        allowed = self.s.editable_kinds
+        return allowed is None or self._edit_kind(q) in allowed
+
     def _edit_kind(self, q: Question) -> IdentityKind | None:
         if q.identity:
             return q.identity
@@ -612,7 +655,7 @@ class CustomerEngine:
         return format_address(merged)
 
     def _candidate_from(self, q: Question, t: Turn) -> str | None:
-        if not q.is_editable:
+        if not self._can_edit(q):
             return None
         kind = self._edit_kind(q)
         if kind == IdentityKind.ADDRESS:

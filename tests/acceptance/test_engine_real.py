@@ -103,7 +103,9 @@ def test_identity_questions_and_editable_fields_are_detected():
 
 def test_full_call_verifies_and_never_speaks_a_hint(engine):
     step = engine.start()
-    assert step.say.startswith("Hi, Priya This verification is being conducted by TPV360")
+    # The customer's name is not said before they have given and confirmed it.
+    assert step.say.startswith("Hi. This verification is being conducted by TPV360")
+    assert "Priya" not in step.say
     said = []
     for k in ["continue", "name", "address", "phone", "holder", "email", "account"]:
         said.append(step.say)
@@ -140,10 +142,12 @@ def test_name_extension_is_not_a_match(engine):
     assert step.say == P.ASK_SPELL.format(part="first name")
 
 
-def test_phone_mismatch_on_stop_question_declines_after_one_reask(engine):
+def test_phone_mismatch_on_stop_question_declines_after_three_tries(engine):
     to(engine, "phone")
     step = engine.handle(value(phone="217 555 0999"))
     assert step.say == P.REPEAT_VALUE.format(label="phone number")
+    step = engine.handle(value(phone="217 555 0999"))
+    assert step.say == P.REPEAT_VALUE_SLOW.format(label="phone number")
     step = engine.handle(value(phone="217 555 0999"))
     assert step.done and step.outcome == Outcome.DECLINED
     assert answers(engine)[-1] == (214978, "No")
@@ -162,6 +166,8 @@ def test_moved_address_is_read_back_and_edited_field_by_field(engine):
     to(engine, "address")
     step = engine.handle(value(street="45 Oak Avenue", state="IL", zip="62704"))
     assert step.say == P.ADDRESS_REPEAT.format(parts="street address and ZIP code")
+    step = engine.handle(value(street="45 Oak Avenue", zip="62704"))
+    assert step.say == P.ADDRESS_REPEAT_SLOW.format(parts="street address and ZIP code")
     step = engine.handle(value(street="45 Oak Avenue", zip="62704"))
     assert step.say == P.READBACK.format(value="45 Oak Avenue, Springfield, Illinois 6 2 7 0 4")
     assert "address_mismatch:15368:214976" in step.flags
@@ -185,6 +191,7 @@ def test_moved_address_is_read_back_and_edited_field_by_field(engine):
 def test_new_state_is_written_in_the_records_format(engine):
     to(engine, "address")
     engine.handle(value(street="123 Main Street", state="WI", zip="62701"))
+    engine.handle(value(state="Wisconsin"))
     step = engine.handle(value(state="Wisconsin"))
     engine.handle(YES)
     step = engine.handle(YES)
@@ -196,6 +203,7 @@ def test_new_state_is_written_in_the_records_format(engine):
 def test_address_edit_failure_ends_incomplete_without_changing_the_record(engine):
     to(engine, "address")
     engine.handle(value(street="45 Oak Avenue", state="IL", zip="62701"))
+    engine.handle(value(street="45 Oak Avenue"))
     engine.handle(value(street="45 Oak Avenue"))
     engine.handle(YES)
     engine.handle(YES)
@@ -235,6 +243,8 @@ def test_wrong_account_number_is_reasked_then_read_back_for_correction(engine):
     to(engine, "account")
     step = engine.handle(value(account_number="1 2 3 4 5 6 7 8"))
     assert step.say == P.REPEAT_VALUE.format(label="account number")
+    step = engine.handle(value(account_number="1 2 3 4 5 6 7 8"))
+    assert step.say == P.REPEAT_VALUE_SLOW.format(label="account number")
     step = engine.handle(value(account_number="1 2 3 4 5 6 7 8"))
     assert step.say.startswith("Just to confirm, that's 1")
     engine.handle(YES)
@@ -312,3 +322,43 @@ def test_finalize_real_decline_uses_customer_disposition_never_agent():
                  port=Port(), policy=agent)
     )  # fmt: skip
     assert res.status != FinalStatus.FINALIZED and res.disposition_id is None
+
+
+# ----------------------------------------------------------------- update policy (email only)
+
+
+@pytest.fixture
+def email_only():
+    return CustomerEngine(
+        load_lead(RAW),
+        EngineSettings(vary_acknowledgements=False, editable_kinds=frozenset({IdentityKind.EMAIL})),
+    )
+
+
+def test_email_only_policy_still_updates_a_new_email(email_only):
+    to(email_only, "email")
+    email_only.handle(value(email="priya at yahoo dot com"))
+    email_only.handle(value(spelled="p r i y a at y a h o o dot com"))
+    email_only.handle(YES)
+    step = email_only.handle(YES)
+    assert step.edits == [
+        EditTagRequest(lead_id=LEAD, field_id=2026, meta_key="email", value="priya@yahoo.com")
+    ]
+
+
+def test_email_only_policy_declines_a_wrong_account_number_after_three_tries(email_only):
+    to(email_only, "account")
+    for _ in range(2):
+        step = email_only.handle(value(account_number="1 2 3 4 5 6 7 8"))
+        assert not step.done
+    step = email_only.handle(value(account_number="1 2 3 4 5 6 7 8"))
+    assert step.done and step.outcome == Outcome.DECLINED
+    assert not step.edits
+    assert answers(email_only)[-1] == (215007, "No")
+
+
+def test_account_number_is_read_back_only_after_it_was_verified(engine):
+    step = to(engine, "confirm")
+    assert "5 6 3 2 0 6 5 0" in step.say  # verified on this call: may be said
+    assert "[ACCOUNT NUMBER]" not in engine.withheld_tags()
+    assert "[ACCOUNT HOLDER FULL NAME -> FIRST NAME]" not in engine.withheld_tags()
