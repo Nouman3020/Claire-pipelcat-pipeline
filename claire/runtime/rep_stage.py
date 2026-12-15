@@ -169,12 +169,23 @@ def enrollment_keyterms(script: LeadScript) -> list[str]:
     terms: list[str] = []
     seen: set[str] = set()
     for tags in script.enrollment.values():
+        # Full names as shown. A first/last field that is not in any of them is stale (a lead
+        # edited in the TPV backend) and must not bias the recognizer.
+        full_words = {
+            word.casefold()
+            for tag, item in tags.items()
+            if _term_kind(tag, item.label) == "name"
+            and {"first_name", "last_name"} & set(item.parts)
+            for word in item.value.split()
+        }
         for tag, item in tags.items():
             kind = _term_kind(tag, item.label)
             if kind == "name":
-                _add_term(terms, seen, item.value)
+                if "->" not in tag or _in_full_names(item.value, full_words):
+                    _add_term(terms, seen, item.value)
                 for part in item.parts.values():
-                    _add_term(terms, seen, part)
+                    if _in_full_names(part, full_words):
+                        _add_term(terms, seen, part)
             elif kind == "email":
                 _add_term(terms, seen, item.value)
             elif kind == "address":
@@ -1520,6 +1531,11 @@ def _as_text(value: object) -> str:
     if isinstance(value, str):
         return value
     return ""
+
+
+def _in_full_names(part: str, full_words: set[str]) -> bool:
+    words = part.casefold().split()
+    return bool(words) and (not full_words or all(w in full_words for w in words))
 
 
 def _term_kind(tag: str, label: str) -> str | None:

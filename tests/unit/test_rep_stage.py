@@ -1193,3 +1193,15 @@ def test_filler_schedule_and_keyterms() -> None:
     terms = enrollment_keyterms(script)
     assert "priya@gmail.com" in terms
     assert "62701" not in terms
+
+
+def test_keyterms_leave_out_name_fields_that_differ_from_the_full_name() -> None:
+    """A lead edited in the TPV backend: stale first/last fields must not bias the recognizer."""
+    body = _lead_body()
+    for block in body["tags"].values():
+        for tag, meta in (block.get("enrollment_tags") or {}).items():
+            if "NAME" in tag and meta.get("field_details"):
+                meta["value"] = "Maria Lopez"
+    terms = enrollment_keyterms(load_lead(body))
+    assert "Maria Lopez" in terms
+    assert "Priya" not in terms and "Sharma" not in terms

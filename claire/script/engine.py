@@ -52,6 +52,7 @@ from claire.matching.name import (
     match_name,
     spelled_readings,
 )
+from claire.matching.name import tokens as name_tokens
 from claire.script import loader
 from claire.script import phrases as P
 from claire.speech import alnum, for_speech, say_digits, say_email, spell_out
@@ -665,9 +666,19 @@ class CustomerEngine:
         return self.script.enrollment[q.lead_id][q.identity_tag]
 
     def _record_name(self, q: Question) -> str:
+        """The full name as the lead shows it. The first/last fields only when it is empty: a
+        lead edited in the TPV backend can keep stale ones (flagged, values never logged)."""
         tag = self._record_tag(q)
         first, last = tag.parts.get("first_name", ""), tag.parts.get("last_name", "")
-        return f"{first} {last}".strip() or tag.value
+        from_parts = f"{first} {last}".strip()
+        if not tag.value.strip():
+            return from_parts
+        shown = name_tokens(tag.value)
+        if from_parts and name_tokens(from_parts) != [shown[0], shown[-1]][: len(shown)]:
+            flag = f"record_name_parts_differ:{q.key}"
+            if flag not in self.flags:
+                self._flag(flag)
+        return tag.value
 
     def _record_address(self, q: Question) -> Address:
         tag = self._record_tag(q)

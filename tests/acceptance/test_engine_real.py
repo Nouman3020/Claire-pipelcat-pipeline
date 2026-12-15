@@ -428,3 +428,45 @@ def test_a_correction_given_with_no_at_the_read_back_is_checked_as_a_spelling(en
         Turn(intent=Intent.NO, value="p r i y a dot s h a r m a at gmail dot com", quote="no")
     )
     assert step.say == P.join(P.ACK, ACCOUNT_Q)
+
+
+# ------------------------- the full name as shown is the record (live call 15 Dec, lead 227)
+
+
+def _renamed(first_part: str, last_part: str, full: str) -> dict:
+    """A lead edited in the TPV backend: the full name changed, the first/last fields not."""
+    raw = json.loads(json.dumps(RAW))
+    tag = raw["tags"]["15368"]["enrollment_tags"]["[ACCOUNT HOLDER FULL NAME]"]
+    tag["value"] = full
+    tag["field_details"][0]["meta_value"] = first_part
+    tag["field_details"][1]["meta_value"] = last_part
+    return raw
+
+
+def test_the_full_name_as_shown_is_what_the_caller_must_say():
+    engine = CustomerEngine(
+        load_lead(_renamed("Priya", "Sharma", "Maria Lopez")),
+        EngineSettings(vary_acknowledgements=False),
+    )
+    to(engine, "name")
+    step = engine.handle(value(name="Maria Lopez"))
+    assert step.say == P.join(P.ACK, ADDR_Q)
+    assert "record_name_parts_differ:15368:214975" in engine.flags
+
+
+def test_the_stale_first_and_last_fields_do_not_pass():
+    engine = CustomerEngine(
+        load_lead(_renamed("Priya", "Sharma", "Maria Lopez")),
+        EngineSettings(vary_acknowledgements=False),
+    )
+    to(engine, "name")
+    step = engine.handle(value(name="Priya Sharma"))
+    assert step.say == P.ASK_SPELL.format(part="full name")
+    step = engine.handle(value(spelled="M A R I A L O P E Z"))
+    assert step.say == P.join(P.ACK, ADDR_Q)
+
+
+def test_matching_full_name_and_fields_raise_no_flag(engine):
+    to(engine, "name")
+    engine.handle(value(name="Priya Sharma"))
+    assert not any(f.startswith("record_name_parts_differ") for f in engine.flags)
