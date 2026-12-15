@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from loguru import logger
@@ -48,26 +49,46 @@ from claire.tpv.ack import TPVUncertain
 YES_NO_KIND = "yesno"
 HOLD_SILENCE_SECONDS = 60.0
 _ACCOUNT_PATTERN = re.compile(r"^[A-Z0-9]+$")
-_ZIP_PATTERN = re.compile(r"\b(\d{5})(?:-\d{4})?\b")
-_DIGIT_RUN = re.compile(r"(?<!\d)(?<!\d )\d(?: \d){4,}(?!\d)")
 _WORD = re.compile(r"[a-z0-9']+", re.IGNORECASE)
-_DIGIT_WORDS = {
+_NUMBER_WORD = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_DIGITS = {
     "zero": "0",
     "oh": "0",
-    "o": "0",
     "one": "1",
     "two": "2",
-    "to": "2",
-    "too": "2",
     "three": "3",
     "four": "4",
-    "for": "4",
     "five": "5",
     "six": "6",
     "seven": "7",
     "eight": "8",
     "nine": "9",
 }
+# Words that are digits only between other digits ("six two to oh one"), else words.
+_MAYBE_DIGITS = {"o": "0", "to": "2", "too": "2", "for": "4"}
+_TEENS = {
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+}
+_TENS = {
+    "twenty": "2",
+    "thirty": "3",
+    "forty": "4",
+    "fifty": "5",
+    "sixty": "6",
+    "seventy": "7",
+    "eighty": "8",
+    "ninety": "9",
+}
+_REPEATS = {"double": 2, "triple": 3}
 _YES = frozenset({"yes", "yeah", "yep", "correct", "that's right", "thats right", "sure", "i do"})
 _NO = frozenset({"no", "nope", "not really", "i don't", "i dont"})
 _IDENTITY_FIELDS = (
@@ -595,15 +616,15 @@ def _text_reading(kind: IdentityKind | None, expect: Expect, text: str) -> dict[
 
 
 def _address_from_nova(text: str) -> dict[str, str]:
-    zip_code = _zip(text)
+    zip_run = _zip_run(text)
     street = text.strip()
-    if zip_code:
-        street = _ZIP_PATTERN.sub("", _spoken_digits(text)).strip(" ,")
+    if zip_run:
+        street = re.sub(r"\s+", " ", text[: zip_run.start] + text[zip_run.end :]).strip(" ,.")
     out: dict[str, str] = {}
     if street:
         out["street"] = street
-    if zip_code:
-        out["zip"] = zip_code
+    if zip_run:
+        out["zip"] = zip_run.digits[:5]
     return out
 
 
@@ -615,27 +636,96 @@ def _account(text: str) -> str:
 
 
 def _dob(text: str) -> str:
-    """Eight digits said one by one are MM DD YYYY (US callers); other forms pass through."""
-    spoken = _spoken_digits(text).strip()
-    if re.fullmatch(r"\d{8}", spoken):
-        return f"{spoken[:2]}/{spoken[2:4]}/{spoken[4:]}"
-    return spoken or text.strip()
+    """Eight digits said one by one or in groups ("oh one, fifteen, nineteen eighty") are
+    MM/DD/YYYY (US callers). Other forms ("January 15, 1980") pass through to the matcher."""
+    runs = _number_runs(text)
+    if len(runs) == 1 and len(runs[0].digits) == 8 and len(runs[0].groups[0][0]) != 4:
+        d = runs[0].digits
+        return f"{d[:2]}/{d[2:4]}/{d[4:]}"
+    return text.strip()
 
 
 def _zip(text: str) -> str:
-    match = _ZIP_PATTERN.search(_spoken_digits(text))
-    return match.group(1) if match else ""
+    run = _zip_run(text)
+    return run.digits[:5] if run else ""
 
 
-def _spoken_digits(text: str) -> str:
-    parts: list[str] = []
-    for token in re.split(r"(\s+)", text.lower()):
-        if token.strip() in _DIGIT_WORDS:
-            parts.append(_DIGIT_WORDS[token.strip()])
-        else:
-            parts.append(token)
-    # "6 2 7 0 1" (digits said one by one) is one number. Shorter runs stay apart.
-    return _DIGIT_RUN.sub(lambda m: m.group(0).replace(" ", ""), "".join(parts))
+_Group = tuple[str, int, int]  # digits, start, end in the text
+
+
+@dataclass(frozen=True)
+class _Run:
+    """Digits said together, and where they sit in the text."""
+
+    groups: tuple[_Group, ...]
+
+    @property
+    def digits(self) -> str:
+        return "".join(g[0] for g in self.groups)
+
+    @property
+    def start(self) -> int:
+        return self.groups[0][1]
+
+    @property
+    def end(self) -> int:
+        return self.groups[-1][2]
+
+
+def _zip_run(text: str) -> _Run | None:
+    """The last five (or nine) digits said together. A number said just before the ZIP code
+    ("apartment 4, 21401") is left off: the ZIP code is the end of its run."""
+    for run in reversed(_number_runs(text)):
+        for k in range(len(run.groups)):
+            tail = _Run(run.groups[k:])
+            if len(tail.digits) in (5, 9):
+                return tail
+    return None
+
+
+def _number_runs(text: str) -> list[_Run]:
+    """Numbers the way people say them, as runs of digits. "two one four, oh one", "21 401"
+    and "twenty one four oh one" are each one run "21401": punctuation between the parts does
+    not split a run, any other word does."""
+    words = [(m.group(0).lower(), m.start(), m.end()) for m in _NUMBER_WORD.finditer(text)]
+    tokens: list[tuple[str | None, int, int, bool]] = []  # digits, start, end, maybe a word
+    i = 0
+    while i < len(words):
+        word, start, end = words[i]
+        after = words[i + 1][0] if i + 1 < len(words) else ""
+        value, maybe = None, False
+        if word.isdigit():
+            value = word
+        elif word in _DIGITS:
+            value = _DIGITS[word]
+        elif word in _TEENS:
+            value = _TEENS[word]
+        elif word in _TENS:
+            value = _TENS[word] + "0"
+            if _DIGITS.get(after, "0") != "0":
+                value, end, i = _TENS[word] + _DIGITS[after], words[i + 1][2], i + 1
+        elif word in _REPEATS and (digit := _DIGITS.get(after) or _MAYBE_DIGITS.get(after)):
+            value, end, i = digit * _REPEATS[word], words[i + 1][2], i + 1
+        elif word in _MAYBE_DIGITS:
+            value, maybe = _MAYBE_DIGITS[word], True
+        tokens.append((value, start, end, maybe))
+        i += 1
+
+    def sure(j: int) -> bool:
+        return 0 <= j < len(tokens) and tokens[j][0] is not None and not tokens[j][3]
+
+    runs: list[_Run] = []
+    groups: list[_Group] = []
+    for j, (value, start, end, maybe) in enumerate(tokens):
+        if value is not None and (not maybe or (sure(j - 1) and sure(j + 1))):
+            groups.append((value, start, end))
+            continue
+        if groups:
+            runs.append(_Run(tuple(groups)))
+            groups = []
+    if groups:
+        runs.append(_Run(tuple(groups)))
+    return runs
 
 
 def _nova_text(fm: FlowManager) -> str:

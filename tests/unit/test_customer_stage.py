@@ -81,3 +81,81 @@ def test_a_date_of_birth_said_digit_by_digit_matches() -> None:
     )
     assert reading == {"dob": "03/15/1985"}
     assert match_dob("1985-03-15", reading["dob"])
+
+
+# ------------------------------------------------- digits said the way people say them
+
+
+def _zip_of(text: str) -> str | None:
+    return primary_reading(IdentityKind.ADDRESS, Expect.VALUE, {}, text).get("zip")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Annapolis, Maryland 21401.",
+        "two one four zero one",
+        "two one four zero one.",
+        "Two, one, four, zero, one.",
+        "two-one-four-oh-one",
+        "twenty one four oh one",
+        "21 401",
+        "214 01.",
+        "my zip is two one four zero one, Maryland",
+        "21401-1234",
+        "two one four, oh one",
+    ],
+)
+def test_a_zip_code_is_read_however_it_is_said(text: str) -> None:
+    assert _zip_of(text) == "21401"
+
+
+def test_double_digits_in_a_zip_code() -> None:
+    assert _zip_of("six two seven double oh") == "62700"
+
+
+def test_a_five_digit_house_number_is_not_the_zip_code() -> None:
+    assert _zip_of("12345 Main Street, Springfield, Illinois 62701") == "62701"
+
+
+@pytest.mark.parametrize("text", ["I moved to Maryland", "123 Main Street", "four or five", ""])
+def test_no_zip_code_is_invented(text: str) -> None:
+    assert _zip_of(text) is None
+
+
+def test_to_and_for_are_words_unless_they_sit_between_digits() -> None:
+    assert _zip_of("I moved to 21401") == "21401"
+    assert _zip_of("six two to oh one") == "62201"
+
+
+def test_the_raw_address_reading_drops_the_spoken_zip_from_the_street() -> None:
+    from claire.runtime.customer_stage import _alternates
+
+    text = "Maryland Renaissance Festival, Annapolis, Maryland, two one four zero one."
+    readings = _alternates(IdentityKind.ADDRESS, Expect.VALUE, {}, text, "")
+    assert readings == [
+        {"street": "Maryland Renaissance Festival, Annapolis, Maryland", "zip": "21401"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "oh one, one five, one nine eight oh.",
+        "zero one fifteen nineteen eighty",
+        "0 1 1 5 1 9 8 0",
+    ],
+)
+def test_a_date_of_birth_said_in_groups_matches(text: str) -> None:
+    from claire.matching.identity import match_dob
+
+    reading = primary_reading(IdentityKind.DOB, Expect.VALUE, {}, text)
+    assert reading == {"dob": "01/15/1980"}
+    assert match_dob("1980-01-15", reading["dob"])
+
+
+def test_a_date_of_birth_said_as_a_date_still_matches() -> None:
+    from claire.matching.identity import match_dob
+
+    reading = primary_reading(IdentityKind.DOB, Expect.VALUE, {}, "January 15, 1980.")
+    assert match_dob("1980-01-15", reading["dob"])
