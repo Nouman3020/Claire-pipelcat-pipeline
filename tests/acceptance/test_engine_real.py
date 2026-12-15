@@ -22,7 +22,7 @@ from claire.script import phrases as P
 from claire.script.engine import CustomerEngine, EngineSettings
 from claire.script.finalize import FinalStatus, finalize
 from claire.script.loader import DispositionPolicy, load_lead
-from claire.speech import spell_out
+from claire.speech import say_email
 
 RAW = json.loads((Path(__file__).parents[1] / "fixtures" / "validate_lead_real.json").read_text())
 LEAD = 15368
@@ -218,7 +218,7 @@ def test_different_email_is_spelled_then_edited_with_label_meta_key(engine):
     step = engine.handle(value(email="priya at yahoo dot com"))
     assert step.say == P.ASK_SPELL.format(part="email address")
     step = engine.handle(value(spelled="p r i y a at y a h o o dot com"))
-    assert step.say == P.READBACK.format(value=spell_out("priya@yahoo.com"))
+    assert step.say == P.READBACK.format(value=say_email("priya@yahoo.com"))
     engine.handle(YES)
     step = engine.handle(YES)
     assert step.edits == [
@@ -362,3 +362,69 @@ def test_account_number_is_read_back_only_after_it_was_verified(engine):
     assert "5 6 3 2 0 6 5 0" in step.say  # verified on this call: may be said
     assert "[ACCOUNT NUMBER]" not in engine.withheld_tags()
     assert "[ACCOUNT HOLDER FULL NAME -> FIRST NAME]" not in engine.withheld_tags()
+
+
+# ------------------------------------------- email: right first time, never a loop (15 Dec)
+
+MISHEARD = value(spelled="p r i y a dot s h a r n a at gmail dot com")  # n for m
+RIGHT = value(spelled="p r i y a dot s h a r m a at gmail dot com.")
+
+
+def test_the_record_email_with_a_sentence_full_stop_passes_first_time(engine):
+    to(engine, "email")
+    step = engine.handle(value(email="Priya dot Sharma at Gmail dot com."))
+    assert step.say == P.join(P.ACK, ACCOUNT_Q)
+
+
+def test_the_record_email_spelled_again_at_the_read_back_passes(engine):
+    to(engine, "email")
+    engine.handle(value(email="priya at yahoo dot com"))
+    step = engine.handle(MISHEARD)
+    assert step.say == P.READBACK.format(value=say_email("priya.sharna@gmail.com"))
+    step = engine.handle(RIGHT)  # the caller spells it again instead of yes / no
+    assert step.say == P.join(P.ACK, ACCOUNT_Q)
+    assert answers(engine)[-1] == (215006, "Yes")
+
+
+def test_no_at_the_email_read_back_asks_to_spell_it_again(engine):
+    to(engine, "email")
+    engine.handle(value(email="priya at yahoo dot com"))
+    engine.handle(MISHEARD)
+    step = engine.handle(NO)
+    assert step.say == P.ASK_SPELL_AGAIN.format(part="email address")
+    assert step.expect == Expect.SPELLING
+    step = engine.handle(RIGHT)
+    assert step.say == P.join(P.ACK, ACCOUNT_Q)
+
+
+def test_the_email_has_three_tries_in_all_then_declines(engine):
+    """Said wrong (1), spelled and read back (2), spelled and read back (3): no more loops."""
+    to(engine, "email")
+    engine.handle(value(email="priya at yahoo dot com"))  # try 1
+    engine.handle(MISHEARD)  # try 2: read back
+    engine.handle(NO)
+    step = engine.handle(MISHEARD)  # try 3: read back
+    assert step.say.startswith("Just to confirm")
+    step = engine.handle(NO)
+    assert step.done and step.outcome == Outcome.DECLINED
+    assert answers(engine)[-1] == (215006, "No")
+
+
+def test_a_new_email_on_the_last_try_can_still_be_updated(engine):
+    to(engine, "email")
+    engine.handle(value(email="priya at yahoo dot com"))
+    engine.handle(MISHEARD)
+    engine.handle(NO)
+    engine.handle(value(spelled="p r i y a at y a h o o dot com"))
+    step = engine.handle(YES)
+    assert step.say == P.PERMISSION.format(label="email", value=say_email("priya@yahoo.com"))
+
+
+def test_a_correction_given_with_no_at_the_read_back_is_checked_as_a_spelling(engine):
+    to(engine, "email")
+    engine.handle(value(email="priya at yahoo dot com"))
+    engine.handle(MISHEARD)
+    step = engine.handle(
+        Turn(intent=Intent.NO, value="p r i y a dot s h a r m a at gmail dot com", quote="no")
+    )
+    assert step.say == P.join(P.ACK, ACCOUNT_Q)

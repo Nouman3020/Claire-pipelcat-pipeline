@@ -47,13 +47,28 @@ def match_phone(record: str, heard: str) -> bool:
     return len(a) >= 7 and a == b
 
 
+_EMAIL_SYMBOL_WORDS = r"(?:at|dot|underscore|dash|hyphen|plus)"
+
+
 def normalize_email(value: str) -> str:
+    """An email as the recognizer writes it -> the address. Understands spoken symbols ("dot",
+    "dash", "at the rate"), spelled letters with commas, full stops or hyphens between them
+    ("S, T, E", "S. T. E.", "S-T-E"), "number seven", and sentence punctuation at the end.
+    A dash is only a dash when said: hyphens between spelled letters are separators."""
     v = " " + value.strip().lower() + " "
+    v = re.sub(r"[,;!?]", " ", v)
+    v = re.sub(r"\bat\s+(?:the\s+rate(?:\s+of)?|sign|symbol)\b", " at ", v)
+    # "S. T. E." and "Dash." -> letters and words without their full stops
+    v = re.sub(r"(?<![a-z0-9.])([a-z0-9])\.(?=\s)", r"\1", v)
+    v = re.sub(rf"\b({_EMAIL_SYMBOL_WORDS})\.(?=\s)", r"\1", v)
+    # "S-T-E-V-E" (letters joined by hyphens) -> "steve"
+    v = re.sub(r"(?<!\S)(?:[a-z0-9]-){2,}[a-z0-9](?!\S)", lambda m: m.group(0).replace("-", ""), v)
+    v = re.sub(r"\bnumber\s+(?=\d|" + "|".join(_NUMBER_WORDS) + r")", " ", v)
     for pattern, repl in _EMAIL_WORDS:
         v = re.sub(pattern, repl, v)
     # "parker seven" -> "parker7". Only whole number words: "o"/"oh" are letters when spelled.
     v = re.sub(_EMAIL_DIGITS, lambda m: _NUMBER_WORDS[m.group(1)], v)
-    return re.sub(r"\s+", "", v)
+    return re.sub(r"\s+", "", v).strip(".")
 
 
 def match_email(record: str, heard: str) -> bool:

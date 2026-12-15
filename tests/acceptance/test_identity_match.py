@@ -1,5 +1,7 @@
 """Spec: local phone / email / date-of-birth checks (no TPV call)."""
 
+import pytest
+
 from claire.matching.identity import match_dob, match_email, match_phone, normalize_email
 
 
@@ -42,3 +44,42 @@ def test_email_digits_said_as_words():
     # Words that only contain a number word, and spelled letters "o", stay as they are.
     assert normalize_email("someone at x dot com") == "someone@x.com"
     assert normalize_email("j o h n at x dot com") == "john@x.com"
+
+
+# ------------------------------------- emails as the recognizer writes them (live call 15 Dec)
+
+
+RECORD_EMAIL = "steve-parker7@gmail.com"
+
+
+@pytest.mark.parametrize(
+    "heard",
+    [
+        "steve dash parker seven at gmail dot com.",  # sentence full stop
+        "Steve-Parker7@gmail.com.",
+        "S, T, E, V, E, dash, P, A, R, K, E, R, seven, at, gmail, dot, com.",
+        "S. T. E. V. E. Dash. P. A. R. K. E. R. 7. At gmail dot com.",
+        "S-T-E-V-E dash P-A-R-K-E-R 7 at gmail dot com",
+        "steve dash parker seven at the rate gmail dot com",
+        "steve dash parker seven at the rate of gmail dot com",
+        "steve dash parker number seven at gmail dot com",
+        "steve dash parker seven at sign gmail dot com",
+        "steve hyphen parker 7 @ gmail . com?",
+    ],
+)
+def test_the_record_email_however_it_is_transcribed_matches(heard):
+    assert match_email(RECORD_EMAIL, heard), normalize_email(heard)
+
+
+@pytest.mark.parametrize(
+    "heard",
+    [
+        "steve parker seven at gmail dot com",  # no dash: a different address
+        "steve dash parker at gmail dot com",  # no 7
+        "steve dash parker seven at gmail dot co",
+        "steve dash parker seventy at gmail dot com",
+        "S-T-E-V-E-P-A-R-K-E-R-7 at gmail dot com",  # hyphens between letters are not a dash
+    ],
+)
+def test_a_different_email_never_matches(heard):
+    assert not match_email(RECORD_EMAIL, heard), normalize_email(heard)

@@ -55,3 +55,18 @@ def test_address_helpers_for_real_field_metas():
     assert meta_part("service_lat") is None
     assert state_like("Wisconsin", "IL") == "WI"
     assert state_like("wi", "Illinois") == "Wisconsin"
+
+
+def test_an_email_read_back_spells_the_name_part_and_says_a_common_domain():
+    from claire.speech import say_email, spell_out
+
+    assert say_email("steve-parker7@gmail.com") == (
+        spell_out("steve-parker7") + ", at gmail dot com"
+    )
+    assert say_email("a.b@yahoo.com").endswith(", at yahoo dot com")
+
+
+def test_an_uncommon_email_domain_is_spelled_too():
+    from claire.speech import say_email, spell_out
+
+    assert say_email("a@xy.io") == spell_out("a") + ", at, " + spell_out("xy.io")

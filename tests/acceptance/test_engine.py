@@ -13,7 +13,7 @@ from claire.domain.models import EditTagRequest, Expect, Intent, Outcome, Turn
 from claire.script import phrases as P
 from claire.script.engine import CustomerEngine, EngineSettings
 from claire.script.loader import load_lead
-from claire.speech import spell_out
+from claire.speech import say_email
 
 YES = Turn(intent=Intent.YES, quote="yes")
 NO = Turn(intent=Intent.NO, quote="no")
@@ -202,7 +202,7 @@ def test_editable_continue_no_offers_update_and_declining_offer_continues(engine
 def test_full_correction_flow_calls_edit_tag_after_permission(engine):
     to_email(engine)
     step = engine.handle(Turn(intent=Intent.NO, value="priya dot s at yahoo dot com"))
-    spelled = spell_out("priya.s@yahoo.com")
+    spelled = say_email("priya.s@yahoo.com")
     assert step.say == P.READBACK.format(value=spelled)
     step = engine.handle(YES)
     assert step.say == P.PERMISSION.format(label="email", value=spelled)
@@ -229,7 +229,7 @@ def test_offer_yes_asks_for_the_correct_value(engine):
     assert step.say == P.ASK_CORRECT.format(label="email")
     assert step.expect == Expect.VALUE
     step = engine.handle(value(email="p@x.com"))
-    assert step.say == P.READBACK.format(value=spell_out("p@x.com"))
+    assert step.say == P.READBACK.format(value=say_email("p@x.com"))
 
 
 def test_permission_refused_stages_negative_and_continues(engine):

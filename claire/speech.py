@@ -87,6 +87,35 @@ def spell_out(value: str) -> str:
     return ", ".join(parts)
 
 
+# Said as words in an email read-back; any other domain is spelled.
+_COMMON_DOMAINS = {
+    "gmail.com": "gmail dot com",
+    "yahoo.com": "yahoo dot com",
+    "hotmail.com": "hotmail dot com",
+    "outlook.com": "outlook dot com",
+    "icloud.com": "icloud dot com",
+    "aol.com": "A O L dot com",
+    "live.com": "live dot com",
+    "msn.com": "M S N dot com",
+    "comcast.net": "comcast dot net",
+    "verizon.net": "verizon dot net",
+    "att.net": "A T T dot net",
+    "me.com": "me dot com",
+}
+
+
+def say_email(value: str) -> str:
+    """Email read-back: the name part spelled, a common domain said as words.
+    "steve-parker7@gmail.com" -> "S as in Sierra, T, E, V, E, dash, ..., 7, at gmail dot com"."""
+    local, at, domain = value.strip().lower().partition("@")
+    if not at:
+        return spell_out(value)
+    common = _COMMON_DOMAINS.get(domain)
+    if common:
+        return f"{spell_out(local)}, at {common}"
+    return f"{spell_out(local)}, at, {spell_out(domain)}"
+
+
 def say_digits(value: str) -> str:
     """Read an ID back one character at a time: "A1255" -> "A, 1, 2, 5, 5"."""
     return ", ".join(ch for ch in value if ch.isalnum())

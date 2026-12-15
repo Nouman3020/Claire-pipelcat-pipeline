@@ -48,7 +48,7 @@ from claire.matching.identity import (
 from claire.matching.name import NameVerdict, match_name, match_spelled
 from claire.script import loader
 from claire.script import phrases as P
-from claire.speech import alnum, for_speech, say_digits, spell_out
+from claire.speech import alnum, for_speech, say_digits, say_email, spell_out
 
 
 class EngineSettings(BaseModel):
@@ -361,7 +361,8 @@ class CustomerEngine:
         if q.identity == IdentityKind.EMAIL:
             if normalize_email(spelled) == normalize_email(self._spell_target):
                 return self._positive(q)
-            if self._can_edit(q):  # a different email: offer the update (read back, permission)
+            if self._can_edit(q):  # a different email: read it back; a new one may be updated
+                self._mismatches += 1
                 return self._negative(q, candidate=normalize_email(spelled), flag="email_mismatch")
             return self._spell_again(q, flag="email_mismatch")
         if match_spelled(self._spell_target, spelled):
@@ -441,6 +442,8 @@ class CustomerEngine:
         return self._unclear(q)
 
     def _on_readback(self, q: Question, t: Turn) -> Step:
+        if q.identity == IdentityKind.EMAIL and t.intent in (Intent.NO, Intent.VALUE):
+            return self._email_not_confirmed(q, t)
         if t.intent == Intent.YES:
             self._changes = self._changes_for(q)
             if not self._changes:  # the "new" value is what we already have
@@ -460,6 +463,22 @@ class CustomerEngine:
             self._phase = Phase.CAPTURE
             return self._ask(P.ASK_CORRECT.format(label=self._label(q)))
         return self._unclear(q)
+
+    def _email_not_confirmed(self, q: Question, t: Turn) -> Step:
+        """The caller did not confirm the email read back. Spelled again: checked like any
+        spelling (the record's email passes at once). A "no": spell it once more, unless the
+        three tries are used up. Every spelling is a try, so this cannot loop."""
+        self._phase = Phase.SPELL
+        spelled = t.fields.get("spelled") or t.fields.get("email") or t.value
+        if spelled and spelled.strip():  # "no, it's p r i y a ..." is a new spelling
+            turn = t.model_copy(
+                update={"intent": Intent.VALUE, "fields": {**t.fields, "spelled": spelled}}
+            )
+            return self._on_spell(q, self._pick_reading(q, turn))  # any reading of the record
+        if self._mismatches >= self.s.identity_max_tries:
+            self._flag(f"correction_attempts_exhausted:{q.key}")
+            return self._refused(q)
+        return self._ask(P.ASK_SPELL_AGAIN.format(part=self._spell_part or "email address"))
 
     def _on_permission(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.YES:
@@ -737,7 +756,9 @@ class CustomerEngine:
 
     def _spoken(self, q: Question, value: str) -> str:
         kind = self._edit_kind(q)
-        if kind in (IdentityKind.EMAIL, IdentityKind.NAME):
+        if kind == IdentityKind.EMAIL:
+            return say_email(value)
+        if kind == IdentityKind.NAME:
             return spell_out(value)
         if kind in (IdentityKind.PHONE, IdentityKind.ACCOUNT_NUMBER):
             return say_digits(value)
