@@ -453,7 +453,8 @@ class TurnLatency(FrameProcessor):
                     stopped = clock["stopped_at"]
             if isinstance(stopped, float):
                 elapsed_ms = max(0, int((time.monotonic() - stopped) * 1000))
-                log_turn(self._call_sid, "rep", turn_metrics(flow, to_first_audio_ms=elapsed_ms))
+                stage = "customer" if current_node(flow).startswith("customer_") else "rep"
+                log_turn(self._call_sid, stage, turn_metrics(flow, to_first_audio_ms=elapsed_ms))
                 self._logged = True
                 self._stopped_at = None
                 if flow is not None:

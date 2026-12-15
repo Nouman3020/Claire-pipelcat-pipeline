@@ -13,6 +13,7 @@ from claire.config import (
     get_settings,
     missing_required,
 )
+from claire.domain.models import IdentityKind
 from claire.script.engine import EngineSettings
 from claire.script.loader import DispositionPolicy
 
@@ -84,6 +85,8 @@ def test_env_overrides_json_policy_and_helpers(monkeypatch: pytest.MonkeyPatch) 
         TPV360_NAME_CONFIRMATION_THRESHOLD="0.9",
         TPV360_IDENTITY_MAX_UNCLEAR="2",
         TPV360_IDENTITY_MAX_ATTEMPTS="4",
+        TPV360_IDENTITY_MAX_TRIES="2",
+        TPV360_EDITABLE_IDENTITIES="email, account_number",
         TPV360_CUSTOMER_INTRODUCTION="Please confirm your details.",
         COMMIT_MODE="PROGRESSIVE",
         LOG_LEVEL="debug",
@@ -111,6 +114,8 @@ def test_env_overrides_json_policy_and_helpers(monkeypatch: pytest.MonkeyPatch) 
         name_threshold=0.9,
         max_unclear=2,
         correction_max_attempts=4,
+        identity_max_tries=2,
+        editable_kinds=frozenset({IdentityKind.EMAIL, IdentityKind.ACCOUNT_NUMBER}),
         address_required=("street", "state", "zip"),
         introduction="Please confirm your details.",
     )
@@ -233,3 +238,10 @@ def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
         assert len(created) == 2
     finally:
         get_settings.cache_clear()
+
+
+def test_editable_identities_default_to_email_and_reject_unknown_names() -> None:
+    assert Settings(_env_file=None).tpv360_editable_identities == ("email",)
+    assert Settings(_env_file=None, tpv360_editable_identities="").tpv360_editable_identities == ()
+    with pytest.raises(ConfigurationError):
+        Settings(_env_file=None, tpv360_editable_identities="email, password")

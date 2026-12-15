@@ -299,12 +299,14 @@ async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:
         await _speak(fm, REPEAT_FALLBACK)
         if pending:
             await _speak(fm, pending)
-        return {"status": "repeated"}, None
+        # NO_RESPONSE: code already spoke. Another LLM run would only end silent and
+        # trigger the repeat a second time.
+        return {"status": "repeated"}, NO_RESPONSE
     facts = clarify_facts(_settings(fm))
     await _speak(fm, facts["why_ids"])
     if pending:
         await _speak(fm, pending)
-    return {"facts": facts}, None
+    return {"facts": facts}, NO_RESPONSE
 
 
 async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:

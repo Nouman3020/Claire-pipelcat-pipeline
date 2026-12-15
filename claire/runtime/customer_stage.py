@@ -86,33 +86,27 @@ _IDENTITY_FIELDS = (
 )
 _DIGIT_FIELDS = frozenset({"phone", "account_number", "dob", "zip"})
 _DIGIT_KINDS = frozenset({IdentityKind.PHONE, IdentityKind.ACCOUNT_NUMBER, IdentityKind.DOB})
-_PRIVATE_TAGS = ("NAME", "EMAIL", "PHONE", "ADDRESS", "ACCOUNT", "DOB", "BIRTH", "AGENT")
 _END_REASONS = frozenset({"asked_for_human", "refuses_to_continue", "wrong_person", "other"})
 
+_SIDE = (
+    "If the caller asks something, makes small talk, or asks to hear it again instead of "
+    "answering, call answer_question with the closest topic (other if none fits); code answers "
+    "and repeats the question. Never answer them yourself, never invent facts. "
+    "hold_on only when they ask you to wait. end_call_request if they refuse to continue, ask "
+    "for a person, or say this is the wrong person."
+)
 YES_TASK = (
-    "The caller is answering yes or no. Do not speak. "
-    "Call submit_answer with intent yes, no, or unclear. "
-    "A side question: call clarify with question, then again with answer set to one sentence "
-    "using only the returned facts. Never pricing beyond those tags, never legal or account "
-    "advice, and never answer for the customer. "
-    "repeat_question hears it again. hold_on means they need a moment. "
-    "end_call_request if they want to stop or are the wrong person."
+    "The caller is answering a yes or no question. Do not speak. "
+    "Call submit_answer with intent yes, no, or unclear. " + _SIDE
 )
 VALUE_TASK = (
     "The caller is stating a value. Do not speak. "
     "Call submit_identity with only the parts you heard. "
-    "Digit fields are taken from the transcript by code; do not invent digits. "
-    "A side question: call clarify with question, then again with one sentence in answer, "
-    "using only returned facts. Never pricing beyond those tags, never legal or account "
-    "advice, and never answer for the customer. "
-    "repeat_question hears it again. end_call_request if they want to stop."
+    "Digit fields are taken from the transcript by code; do not invent digits. " + _SIDE
 )
 SPELL_TASK = (
     "The caller is spelling. Do not speak. Call submit_identity with spelled set to the letters. "
-    "Code reads the transcript for the letters. "
-    "A side question: call clarify, then one sentence in answer from returned facts only. "
-    "Never pricing beyond those tags, never legal or account advice, never answer for them. "
-    "repeat_question hears it again. end_call_request if they want to stop."
+    "Code reads the transcript for the letters. " + _SIDE
 )
 
 NodeResult = tuple[dict[str, str], Any]
@@ -252,32 +246,42 @@ async def submit_fast_yes_no(fm: FlowManager) -> NodeResult:
     text = _transcript(fm)
     intent = yes_no_intent(text)
     if intent is None:
-        return await clarify({}, fm)
+        return await repeat_fallback(fm)
     repeated = _repeat_if_talked_over(fm)
     if repeated is not None:
         return repeated
     return await _apply(fm, Turn(intent=intent, quote=text))
 
 
-async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:
-    """One sentence from fixed facts, then the current prompt, both spoken by code."""
+async def repeat_fallback(fm: FlowManager) -> NodeResult:
+    """Nothing usable was understood: say so and repeat the pending question. Code speaks."""
     from claire.runtime.rep_stage import REPEAT_FALLBACK
     from claire.runtime.turn_guard import arm_silence_watchdog
 
     arm_silence_watchdog(fm)
-    answer = _text(args.get("answer"))
-    question = _text(args.get("question"))
-    if not answer:
-        if not question:
-            await _speak(fm, REPEAT_FALLBACK)
-            pending = _pending(fm)
-            if pending:
-                await _speak(fm, pending)
-            # NO_RESPONSE: no second LLM run, which would only end silent and repeat again.
-            return {"status": "repeated"}, NO_RESPONSE
-        return _clarify_payload(fm), None
+    await _speak(fm, REPEAT_FALLBACK)
+    pending = _pending(fm)
+    if pending:
+        await _speak(fm, pending)
+    # NO_RESPONSE: no second LLM run, which would only end silent and repeat again.
+    return {"status": "repeated"}, NO_RESPONSE
+
+
+async def answer_question(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    """A side question or small talk: a fixed answer from the script, then the question again."""
+    from claire.runtime.asides import TOPICS, answer
+    from claire.runtime.turn_guard import arm_silence_watchdog
+
+    arm_silence_watchdog(fm)
+    topic = args.get("topic")
+    if topic not in TOPICS:
+        topic = "other"
     engine = _engine(fm)
-    step = engine.aside(answer)
+    _log_step(fm, f"customer aside topic={topic}")
+    if topic == "repeat":
+        return {"status": "repeat"}, node_for_step(fm, engine.repeat())
+    sentence = answer(topic, engine, opening_text=_settings(fm).opening_text)
+    step = engine.aside(sentence)
     await _remember(fm)
     return {"status": "aside"}, node_for_step(fm, step)
 
@@ -286,16 +290,7 @@ async def recover_customer_silence(fm: FlowManager) -> None:
     """A customer reply with no tool call must not leave the caller in silence."""
     if fm.state.get("ended") or fm.state.get("closed"):
         return
-    await clarify({}, fm)
-
-
-async def repeat_question(args: FlowArgs, fm: FlowManager) -> NodeResult:
-    del args
-    from claire.runtime.turn_guard import arm_silence_watchdog
-
-    arm_silence_watchdog(fm)
-    engine = _engine(fm)
-    return {"status": "repeat"}, node_for_step(fm, engine.repeat())
+    await repeat_fallback(fm)
 
 
 async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:
@@ -306,7 +301,7 @@ async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:
     arm_silence_watchdog(fm)
     if not _hold_requested(fm):
         _log_step(fm, "customer hold rejected")
-        return await clarify({}, fm)
+        return await repeat_fallback(fm)
     step = _engine(fm).hold()
     return {"status": "holding"}, node_for_step(fm, step)
 
@@ -366,24 +361,11 @@ async def cancel_customer_hold(fm: FlowManager) -> None:
         await task
 
 
-def clarify_facts(script: LeadScript) -> dict[str, str]:
-    """Who, why, what TPV360 is, plus non-identity script tags. No advice."""
-    facts = {
-        "who": "Claire is an independent verification agent.",
-        "why": "This call confirms the enrollment the customer agreed to.",
-        "tpv": "TPV360 is the verification company conducting this call.",
-    }
-    for key, value in _plan_tags(script).items():
-        facts[key] = value
-    return facts
-
-
 def _tools(expect: Expect) -> list[FlowsFunctionSchema]:
-    tools = [_answer_tool(), _clarify_tool(), _repeat_tool(), _end_tool()]
+    """At most five: answer, (identity), side question, hold, end."""
+    tools = [_answer_tool(), _question_tool(), _hold_tool(), _end_tool()]
     if expect in (Expect.VALUE, Expect.SPELLING):
         tools.insert(1, _identity_tool())
-    else:
-        tools.insert(3, _hold_tool())
     return tools
 
 
@@ -415,26 +397,18 @@ def _identity_tool() -> FlowsFunctionSchema:
     )
 
 
-def _clarify_tool() -> FlowsFunctionSchema:
+def _question_tool() -> FlowsFunctionSchema:
+    from claire.runtime.asides import TOPIC_HELP, TOPICS
+
     return FlowsFunctionSchema(
-        name="clarify",
+        name="answer_question",
         description=(
-            "Side question. First call with question. Then call again with answer set to "
-            "ONE sentence from the returned facts only. Do not speak. Code repeats the prompt."
+            "The caller asked something or made small talk instead of answering. Pick the "
+            f"closest topic: {TOPIC_HELP}. Do not speak; code answers and repeats the question."
         ),
-        properties={"question": {"type": "string"}, "answer": {"type": "string"}},
-        required=[],
-        handler=clarify,
-    )
-
-
-def _repeat_tool() -> FlowsFunctionSchema:
-    return FlowsFunctionSchema(
-        name="repeat_question",
-        description="The caller asked to hear the question again. Do not speak.",
-        properties={},
-        required=[],
-        handler=repeat_question,
+        properties={"topic": {"type": "string", "enum": list(TOPICS)}},
+        required=["topic"],
+        handler=answer_question,
     )
 
 
@@ -672,41 +646,6 @@ def _nova_text(fm: FlowManager) -> str:
     return text if isinstance(text, str) else ""
 
 
-def _clarify_payload(fm: FlowManager) -> dict[str, Any]:
-    script = _engine(fm).script
-    facts = clarify_facts(script)
-    return {
-        "status": "clarify",
-        "instruction": (
-            "Reply by calling clarify again with answer set to ONE short sentence "
-            "using only these facts. Do not speak. Code will repeat the question."
-        ),
-        "facts": facts,
-        "question": _current_question(fm),
-        "tags": _plan_tags(script),
-    }
-
-
-def _plan_tags(script: LeadScript) -> dict[str, str]:
-    tags: dict[str, str] = {}
-    for lead_tags in script.tags.values():
-        for key, value in lead_tags.items():
-            if any(word in key.upper() for word in _PRIVATE_TAGS):
-                continue
-            text = "" if value is None else str(value).strip()
-            if text:
-                tags[key] = text
-    return tags
-
-
-def _current_question(fm: FlowManager) -> str:
-    engine = _engine(fm)
-    question = engine.current_question
-    if question is None:
-        return ""
-    return for_speech(render(engine.script, question.spoken, question.lead_id))
-
-
 def _includes_statement(fm: FlowManager, say: str) -> bool:
     engine = fm.state.get("engine")
     if not isinstance(engine, CustomerEngine):
@@ -714,7 +653,10 @@ def _includes_statement(fm: FlowManager, say: str) -> bool:
     for question in engine.script.questions:
         if question.qtype is not QuestionType.STATEMENT:
             continue
-        spoken = for_speech(render(engine.script, question.spoken, question.lead_id))
+        # Rendered exactly as the engine says statements (unverified details left out).
+        spoken = for_speech(
+            render(engine.script, question.spoken, question.lead_id, engine.withheld_tags())
+        )
         if spoken and spoken in say:
             return True
     return False

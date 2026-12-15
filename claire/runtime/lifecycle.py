@@ -41,7 +41,14 @@ async def settle(fm: Any, *, hangup: bool) -> FinalResult | None:
     if result.disposition_id is not None:
         fm.state["disposition_id"] = result.disposition_id
     await _remember(fm, engine, result)
-    _log(fm, "customer settle status={} category={}", result.status.value, result.category or "")
+    _log(
+        fm,
+        "customer settle status={} category={} disposition={} saved={}",
+        result.status.value,
+        result.category or "",
+        result.disposition_id if result.disposition_id is not None else "",
+        len(result.saved),
+    )
     return result
 
 
@@ -72,6 +79,7 @@ async def _finalize(
             policy=disposition_policy(settings),
             hangup=hangup,
             already_saved=set(stored.saved_keys) if stored is not None else set(),
+            withheld=engine.withheld_tags(),
         )
     except Exception as exc:
         _log(fm, "finalize failed: {}", type(exc).__name__)
