@@ -9,12 +9,15 @@ Pipeline construction lives in `claire/runtime/pipeline.py`.
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import WebSocket
 from loguru import logger
 from pipecat.frames.frames import EndFrame, TTSSpeakFrame
 from pipecat.runner.utils import parse_telephony_websocket
 
 from claire.runtime.close import close_from_flow
+from claire.runtime.customer_stage import cancel_customer_hold
 from claire.runtime.pipeline import CallRuntime, build_runtime
 from claire.runtime.rep_stage import (
     UNABLE_LINE,
@@ -61,9 +64,6 @@ def _wire(runtime: CallRuntime, deps: CallDeps) -> None:
 
     @runtime.transport.event_handler("on_client_disconnected")
     async def on_disconnected(_transport: object, _client: object) -> None:
-        runtime.flow.state["closed"] = True
-        await cancel_handover(runtime.flow)
-        await cancel_hold(runtime.flow)
         if runtime.flow.state.get("tpv") is None:
             try:
                 runtime.flow.state["tpv"] = deps.tpv.for_call(runtime.call_sid)
@@ -71,8 +71,22 @@ def _wire(runtime: CallRuntime, deps: CallDeps) -> None:
                 logger.bind(call_sid=runtime.call_sid).error(
                     "disconnect client failed: {}", type(exc).__name__
                 )
-        await close_from_flow(runtime.flow, flag="caller_hangup")
+        await media_closed(runtime.flow)
         await runtime.runner.cancel()
+
+
+async def media_closed(flow: Any) -> None:
+    """The caller's line closed. Close once; a close already running is waited for.
+
+    Mid-script this is a customer hang-up (finalize decides whether anything is
+    written). After the script ended it only waits for the running finalize, so the
+    runner is cancelled after the writes, never in the middle of them.
+    """
+    flow.state["closed"] = True
+    await cancel_handover(flow)
+    await cancel_hold(flow)
+    await cancel_customer_hold(flow)
+    await close_from_flow(flow, flag="caller_hangup")
 
 
 async def begin_call(runtime: CallRuntime, deps: CallDeps) -> None:

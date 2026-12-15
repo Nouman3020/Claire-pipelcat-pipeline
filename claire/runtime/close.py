@@ -1,14 +1,20 @@
 """One close per call. The media path claims first; a later caller returns.
 
 Sequence, exactly once for the winner of ``claim_finalize``:
-claim -> (Phase 6 finalize writes go here) -> ``CallStore.end`` -> record file
--> ``claim_disconnect_event`` -> call-events ``disconnected``.
+claim -> settle (customer finalize: save-answers, verification) -> ``CallStore.end``
+-> record file -> ``claim_disconnect_event`` -> call-events ``disconnected``.
+
+On the media path the whole sequence runs in one task, shielded from cancellation.
+A second close on the same call (a hang-up during the closing, a repeated
+disconnect) waits for that task and never writes.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +24,18 @@ from claire.domain.models import Outcome
 from claire.script.finalize import FinalStatus
 from claire.store.calls import CallEnded, CallNotFound, CallState, CallStore, CallUnreadable, Stage
 from claire.store.records import write_call_record
+
+
+@dataclass(frozen=True)
+class Settled:
+    """What finalize decided. Sealed into the call record and the disconnected event."""
+
+    outcome: Outcome
+    final_status: FinalStatus
+    disposition_id: int | None
+
+
+Settle = Callable[[], Awaitable[Settled | None]]
 
 
 async def close_call(
@@ -31,6 +49,7 @@ async def close_call(
     final_status: FinalStatus = FinalStatus.SKIPPED,
     disposition_id: int | None = None,
     record_transcripts: bool = False,
+    settle: Settle | None = None,
 ) -> bool:
     """Close once. Returns False when another path already claimed finalize."""
     try:
@@ -42,8 +61,12 @@ async def close_call(
         return False
     if flag:
         await _add_flag(calls, call_sid, flag)
-    # Phase 6 runs save-answers and verification here, on the media path,
-    # before the record is sealed. Phase 5 writes nothing to TPV360.
+    if settle is not None:
+        settled = await _run_settle(call_sid, settle)
+        if settled is not None:
+            outcome = settled.outcome
+            final_status = settled.final_status
+            disposition_id = settled.disposition_id
     state = await _seal(calls, call_sid, outcome, final_status, disposition_id)
     if state is None:
         return True
@@ -60,11 +83,28 @@ async def close_call(
 
 
 async def close_from_flow(fm: Any, *, flag: str | None) -> bool:
-    """Close using the objects the media path stored on the flow."""
+    """Close using the objects the media path stored on the flow.
+
+    The first close runs in its own task; cancelling the caller (the runner
+    stopping, a hang-up) does not stop a finalize halfway. Any later close waits
+    for that task and returns False.
+    """
+    running = fm.state.get("close_task")
+    if isinstance(running, asyncio.Task):
+        with contextlib.suppress(Exception):
+            await asyncio.shield(running)
+        return False
+    caller = asyncio.current_task()
+    task = asyncio.create_task(_close_once(fm, flag=flag, keep=caller))
+    fm.state["close_task"] = task
+    return await asyncio.shield(task)
+
+
+async def _close_once(fm: Any, *, flag: str | None, keep: asyncio.Task[Any] | None) -> bool:
     from claire.runtime.turn_guard import cancel_call_tasks
 
-    await cancel_call_tasks(fm)
-    await _stop_side_channels(fm)
+    await cancel_call_tasks(fm, keep=keep)
+    await _stop_side_channels(fm, keep=keep)
     call_sid = fm.state.get("call_sid")
     calls = fm.state.get("calls")
     settings = fm.state.get("settings")
@@ -73,35 +113,56 @@ async def close_from_flow(fm: Any, *, flag: str | None) -> bool:
             "close skipped, call context missing"
         )
         return False
-    if flag == "caller_hangup":
-        from claire.runtime.lifecycle import on_caller_hangup
+    hangup = flag == "caller_hangup"
 
-        await on_caller_hangup(fm)
+    async def settle() -> Settled | None:
+        from claire.runtime.lifecycle import settle as settle_customer
+
+        result = await settle_customer(fm, hangup=hangup)
+        if result is None:
+            return None
+        return Settled(
+            outcome=_outcome(fm.state.get("outcome")),
+            final_status=result.status,
+            disposition_id=result.disposition_id,
+        )
+
     raw_disposition = fm.state.get("disposition_id")
     disposition_id = raw_disposition if isinstance(raw_disposition, int) else None
-    outcome = _outcome(fm.state.get("outcome"))
     return await close_call(
         calls,
         call_sid=call_sid,
         data_dir=settings.data_dir,
         tpv=fm.state.get("tpv"),
         flag=flag,
-        outcome=outcome,
+        outcome=_outcome(fm.state.get("outcome")),
         final_status=_final_status(fm.state.get("final_status")),
         disposition_id=disposition_id,
         record_transcripts=bool(settings.record_transcripts),
+        settle=settle,
     )
 
 
-async def _stop_side_channels(fm: Any) -> None:
-    """Nova is a side socket. Closing the call must close it, once."""
+async def _run_settle(call_sid: str, settle: Settle) -> Settled | None:
+    try:
+        return await settle()
+    except Exception as exc:
+        logger.bind(call_sid=call_sid).error("close settle failed: {}", type(exc).__name__)
+        return None
+
+
+async def _stop_side_channels(fm: Any, *, keep: asyncio.Task[Any] | None = None) -> None:
+    """Nova is a side socket. Closing the call must close it, once.
+
+    `keep` is the task ending the call (e.g. the hold timeout): it is not cancelled.
+    """
     handle = fm.state.get("lead_hold_handle")
     if handle is not None:
         handle.cancel()
         fm.state["lead_hold_handle"] = None
         fm.state["lead_hold_token"] = None
     task = fm.state.get("customer_hold_task")
-    if task is not None and not task.done() and task is not asyncio.current_task():
+    if task is not None and not task.done() and task not in (asyncio.current_task(), keep):
         task.cancel()
         with contextlib.suppress(Exception):
             await task

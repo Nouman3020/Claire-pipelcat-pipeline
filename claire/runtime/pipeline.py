@@ -42,6 +42,7 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -374,16 +375,18 @@ class CaptureSpeechGate(FrameProcessor):
 
     Checked `pipecat/services/tts_service.py`: TTS skips `LLMTextFrame` and the
     full-response start/end frames when `skip_tts` is true. `TTSSpeakFrame` is
-    independent, so a code line still plays. Tool frames are queued after the
-    start frame (`pipecat/services/llm_service.py` `broadcast_frame`), so a
-    counter taken at start is not wiped by a tool that already ran.
+    independent, so a code line still plays. `FunctionCallsStartedFrame` is a
+    system frame (`pipecat/services/llm_service.py` `broadcast_frame`) and can
+    overtake the queued start frame, so tools are counted from one end to the next.
     """
 
     def __init__(self, flow_getter: Callable[[], FlowManager | None]) -> None:
         super().__init__()
         self._flow_getter = flow_getter
-        self._tools = 0
-        self._tools_at_start = 0
+        # Tool calls seen since the last response ended. FunctionCallsStartedFrame is a
+        # system frame and can overtake the queued LLMFullResponseStartFrame, so the
+        # count is not reset at Start.
+        self._tools_since_end = 0
         self._open = False
         self._recover_tasks: set[asyncio.Task[None]] = set()
 
@@ -398,14 +401,13 @@ class CaptureSpeechGate(FrameProcessor):
         node = self._node()
         if isinstance(frame, LLMFullResponseStartFrame):
             self._open = True
-            self._tools_at_start = self._tools
         elif isinstance(frame, FunctionCallsStartedFrame):
-            self._tools += len(frame.function_calls)
+            self._tools_since_end += len(frame.function_calls)
         elif isinstance(frame, LLMFullResponseEndFrame) and self._open:
             self._open = False
-            if self._tools == self._tools_at_start and (
-                node in _CAPTURE_RECOVER or node.startswith("customer_")
-            ):
+            silent = self._tools_since_end == 0
+            self._tools_since_end = 0
+            if silent and (node in _CAPTURE_RECOVER or node.startswith("customer_")):
                 flow = self._flow_getter()
                 if flow is not None:
                     if node in _CAPTURE_RECOVER:
@@ -497,6 +499,33 @@ def aggregator_params(
         user_mute_strategies=[mute, calls],
         user_idle_timeout=idle_seconds,
     )
+
+
+def attach_turn_events(
+    user_agg: LLMUserAggregator,
+    flow: FlowManager,
+    worker: PipelineWorker,
+    call_sid: str,
+) -> None:
+    """Idle re-prompt and the stored transcript. Tests attach the same handlers."""
+
+    @user_agg.event_handler("on_user_turn_idle")
+    async def on_idle(_aggregator: object) -> None:
+        if not idle_prompt_allowed(flow.state):
+            return
+        await worker.queue_frames([TTSSpeakFrame(text=IDLE_PROMPT)])
+
+    @user_agg.event_handler("on_user_turn_stopped")
+    async def on_turn_stopped(_aggregator: object, _strategy: object, message: object) -> None:
+        content = getattr(message, "content", None)
+        # An empty timeout must not wipe the transcript the fast path already stored.
+        if isinstance(content, str) and content:
+            flow.state["last_transcript"] = content
+        log_voice(
+            call_sid,
+            "user_turn_completed",
+            chars=len(content) if isinstance(content, str) else 0,
+        )
 
 
 def build_runtime(
@@ -615,23 +644,7 @@ def build_runtime(
         nova=nova,
     )
 
-    @user_agg.event_handler("on_user_turn_idle")
-    async def on_idle(_aggregator: object) -> None:
-        if not idle_prompt_allowed(flow.state):
-            return
-        await worker.queue_frames([TTSSpeakFrame(text=IDLE_PROMPT)])
-
-    @user_agg.event_handler("on_user_turn_stopped")
-    async def on_turn_stopped(_aggregator: object, _strategy: object, message: object) -> None:
-        content = getattr(message, "content", None)
-        # An empty timeout must not wipe the transcript the fast path already stored.
-        if isinstance(content, str) and content:
-            flow.state["last_transcript"] = content
-        log_voice(
-            call_sid,
-            "user_turn_completed",
-            chars=len(content) if isinstance(content, str) else 0,
-        )
+    attach_turn_events(user_agg, flow, worker, call_sid)
 
     @user_agg.event_handler("on_user_mute_started")
     async def on_mute_started(_aggregator: object) -> None:

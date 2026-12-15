@@ -112,21 +112,13 @@ class TPV360Client:
         )
         return result
 
-    async def _edit_tag(
-        self,
-        call_sid: str,
-        request: EditTagRequest,
-        *,
-        question_id: int,
-        attempt: int,
-    ) -> None:
+    async def _edit_tag(self, call_sid: str, request: EditTagRequest) -> None:
         body = {
             "leadId": request.lead_id,
             "fieldId": request.field_id,
             "metaKey": request.meta_key,
             "value": request.value,
         }
-        del question_id, attempt
         key = edit_receipt_key(request)
         await self._mutate(call_sid, key, Op.EDIT_TAG, f"{_AGENT_API}/edit-tag", body)
 
@@ -309,10 +301,8 @@ class CallTPV:
     ) -> dict[str, Any]:
         return await self._client._validate_lead(self.call_sid, client_id, agent_id, lead_reference)
 
-    async def edit_tag(self, request: EditTagRequest, *, question_id: int, attempt: int) -> None:
-        await self._client._edit_tag(
-            self.call_sid, request, question_id=question_id, attempt=attempt
-        )
+    async def edit_tag(self, request: EditTagRequest) -> None:
+        await self._client._edit_tag(self.call_sid, request)
 
     async def save_answer(self, answer: SaveAnswer) -> None:
         await self._client._save_answer(self.call_sid, answer)

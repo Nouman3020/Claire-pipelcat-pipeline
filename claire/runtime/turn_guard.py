@@ -37,20 +37,25 @@ def arm_silence_watchdog(flow: Any) -> None:
     flow.state["silence_watchdog"] = task
 
 
-async def cancel_call_tasks(flow: Any) -> None:
-    """Call end cancels the fast-path task and the watchdog. A new turn does not."""
+async def cancel_call_tasks(flow: Any, *, keep: asyncio.Task[Any] | None = None) -> None:
+    """Call end cancels the fast-path task and the watchdog. A new turn does not.
+
+    The task that is ending the call (`keep`, or the current task) is never cancelled:
+    it still has to speak the goodbye and move to the end node.
+    """
     flow.state["call_closing"] = True
+    spared = {asyncio.current_task(), keep}
     watch = flow.state.get("silence_watchdog")
-    if isinstance(watch, asyncio.Task) and not watch.done():
+    if isinstance(watch, asyncio.Task) and not watch.done() and watch not in spared:
         watch.cancel()
-    tasks = list(flow.state.get("fast_tasks") or [])
+    tasks = [task for task in list(flow.state.get("fast_tasks") or []) if task not in spared]
     for task in tasks:
         if not task.done():
             task.cancel()
     for task in tasks:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
-    if isinstance(watch, asyncio.Task):
+    if isinstance(watch, asyncio.Task) and watch not in spared:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await watch
 

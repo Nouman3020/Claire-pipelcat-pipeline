@@ -1,8 +1,10 @@
-"""Customer finalize and call end. Writes happen once, then the existing close seals.
+"""Customer finalize. Runs only inside the single close path, after ``claim_finalize``.
 
-`COMMIT_MODE=finalize` is the only mode that calls `finalize()`. A caller hang-up
-mid-script aborts and passes `hangup=True`. Disconnect is still sent once by
-`close_call`, with `dispositionId` only when one was finalised.
+``close_from_flow`` calls ``settle`` once per call, in the claimed close task, so the
+writes happen exactly once and before ``CallStore.end`` and ``disconnected``.
+Only ``COMMIT_MODE=finalize`` writes. A close before the script ended aborts the
+engine (outcome incomplete); a caller hang-up then becomes ``customerhangup``, which
+writes only when that disposition is approved.
 """
 
 from __future__ import annotations
@@ -17,37 +19,30 @@ from claire.script.engine import CustomerEngine
 from claire.script.finalize import FinalResult, FinalStatus, finalize
 from claire.store.calls import CallState
 
-_DONE = frozenset({Outcome.VERIFIED, Outcome.DECLINED})
+_STATUS_FLAGS = {
+    FinalStatus.DISPOSITION_UNRESOLVED: "disposition_unresolved",
+    FinalStatus.COMMIT_FAILED: "commit_failed",
+    FinalStatus.VERIFICATION_FAILED: "verification_failed",
+}
 
 
-async def settle(fm: Any, *, hangup: bool) -> FinalResult:
-    """Run finalize at most once. A later close must not write again."""
-    stored = fm.state.get("final_result")
-    if fm.state.get("customer_committed") and isinstance(stored, FinalResult):
-        return stored
+async def settle(fm: Any, *, hangup: bool) -> FinalResult | None:
+    """Finalize the customer stage. None when the call never reached it."""
     engine = fm.state.get("engine")
     if not isinstance(engine, CustomerEngine):
-        result = FinalResult(status=FinalStatus.SKIPPED)
-        _store(fm, result, Outcome.INCOMPLETE)
-        return result
-    if hangup and not engine.finished:
+        return None
+    if not engine.finished:
         engine.abort()
     outcome = engine.outcome or Outcome.INCOMPLETE
-    fm.state["outcome"] = outcome
     result = await _finalize(fm, engine, outcome, hangup=hangup)
-    _store(fm, result, outcome)
-    await _remember(fm, engine)
+    fm.state["final_result"] = result
+    fm.state["final_status"] = result.status
+    fm.state["outcome"] = outcome
+    if result.disposition_id is not None:
+        fm.state["disposition_id"] = result.disposition_id
+    await _remember(fm, engine, result)
     _log(fm, "customer settle status={} category={}", result.status.value, result.category or "")
     return result
-
-
-async def on_caller_hangup(fm: Any) -> None:
-    """Media socket closed. Mid-script becomes customerhangup; a finished call is left alone."""
-    if fm.state.get("customer_committed"):
-        return
-    if not isinstance(fm.state.get("engine"), CustomerEngine):
-        return
-    await settle(fm, hangup=True)
 
 
 async def _finalize(
@@ -60,14 +55,12 @@ async def _finalize(
     settings = fm.state.get("settings")
     if settings is None or getattr(settings, "commit_mode", "finalize") != "finalize":
         return FinalResult(status=FinalStatus.SKIPPED)
-    if outcome not in _DONE and not hangup:
-        return FinalResult(status=FinalStatus.SKIPPED)
     client = fm.state.get("tpv")
-    lead_reference = _lead_reference(fm)
     call_sid = fm.state.get("call_sid")
+    stored = await _stored_call(fm)
+    lead_reference = _lead_reference(fm, stored)
     if client is None or not isinstance(call_sid, str) or not lead_reference:
-        return FinalResult(status=FinalStatus.SKIPPED, category=_category(outcome, hangup))
-    saved = _saved_keys(fm)
+        return FinalResult(status=FinalStatus.SKIPPED)
     try:
         return await finalize(
             engine.script,
@@ -78,73 +71,55 @@ async def _finalize(
             port=client,
             policy=disposition_policy(settings),
             hangup=hangup,
-            already_saved=saved,
+            already_saved=set(stored.saved_keys) if stored is not None else set(),
         )
     except Exception as exc:
         _log(fm, "finalize failed: {}", type(exc).__name__)
         return FinalResult(status=FinalStatus.COMMIT_FAILED)
 
 
-def _store(fm: Any, result: FinalResult, outcome: Outcome) -> None:
-    fm.state["customer_committed"] = True
-    fm.state["final_result"] = result
-    fm.state["final_status"] = result.status
-    fm.state["outcome"] = outcome
-    if result.disposition_id is not None:
-        fm.state["disposition_id"] = result.disposition_id
-
-
-async def _remember(fm: Any, engine: CustomerEngine) -> None:
+async def _remember(fm: Any, engine: CustomerEngine, result: FinalResult) -> None:
     from claire.runtime.rep_stage import remember
 
-    result = fm.state.get("final_result")
-    saved = list(result.saved) if isinstance(result, FinalResult) else []
+    flags = list(engine.flags)
+    status_flag = _STATUS_FLAGS.get(result.status)
+    if status_flag:
+        flags.append(status_flag)
 
     def apply(state: CallState) -> None:
         state.staged_answers = list(engine.staged)
         state.outcome = engine.outcome
-        if saved:
-            state.saved_keys = list(dict.fromkeys([*state.saved_keys, *saved]))
-        for flag in engine.flags:
+        if result.saved:
+            state.saved_keys = list(dict.fromkeys([*state.saved_keys, *result.saved]))
+        for flag in flags:
             if flag not in state.flags:
                 state.flags.append(flag)
-        status = fm.state.get("final_status")
-        if isinstance(status, FinalStatus):
-            state.final_status = status
-        disposition = fm.state.get("disposition_id")
-        if isinstance(disposition, int):
-            state.disposition_id = disposition
+        state.final_status = result.status
+        if result.disposition_id is not None:
+            state.disposition_id = result.disposition_id
 
     await remember(fm, apply)
 
 
-def _saved_keys(fm: Any) -> set[str]:
+async def _stored_call(fm: Any) -> CallState | None:
+    """The Redis record (saved keys from an earlier attempt, lead reference)."""
     calls = fm.state.get("calls")
-    state = getattr(calls, "state", None)
-    keys = getattr(state, "saved_keys", None)
-    if not isinstance(keys, list):
-        return set()
-    return {item for item in keys if isinstance(item, str)}
+    call_sid = fm.state.get("call_sid")
+    if calls is None or not isinstance(call_sid, str):
+        return None
+    try:
+        return await calls.get(call_sid)
+    except Exception as exc:
+        _log(fm, "call record read failed: {}", type(exc).__name__)
+        return None
 
 
-def _lead_reference(fm: Any) -> str:
+def _lead_reference(fm: Any, stored: CallState | None) -> str:
     raw = fm.state.get("lead_reference")
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
-    calls = fm.state.get("calls")
-    state = getattr(calls, "state", None)
-    stored = getattr(state, "lead_reference", None)
-    return stored.strip() if isinstance(stored, str) else ""
-
-
-def _category(outcome: Outcome, hangup: bool) -> str | None:
-    if outcome is Outcome.VERIFIED:
-        return "verified"
-    if outcome is Outcome.DECLINED:
-        return "decline"
-    if hangup:
-        return "customerhangup"
-    return None
+    value = stored.lead_reference if stored is not None else None
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _log(fm: Any, message: str, *args: object) -> None:

@@ -26,14 +26,13 @@ from pipecat.flows.types import (
 )
 from pipecat.frames.frames import TTSSpeakFrame
 
-from claire.config import Settings, disposition_policy, engine_settings
+from claire.config import Settings, engine_settings
 from claire.domain.models import (
     Expect,
     IdentityKind,
     Intent,
     LeadScript,
     Outcome,
-    Question,
     QuestionType,
     Step,
     Turn,
@@ -50,6 +49,7 @@ YES_NO_KIND = "yesno"
 HOLD_SILENCE_SECONDS = 60.0
 _ACCOUNT_PATTERN = re.compile(r"^[A-Z0-9]+$")
 _ZIP_PATTERN = re.compile(r"\b(\d{5})(?:-\d{4})?\b")
+_DIGIT_RUN = re.compile(r"(?<!\d)(?<!\d )\d(?: \d){4,}(?!\d)")
 _WORD = re.compile(r"[a-z0-9']+", re.IGNORECASE)
 _DIGIT_WORDS = {
     "zero": "0",
@@ -84,6 +84,8 @@ _IDENTITY_FIELDS = (
     "account_number",
     "spelled",
 )
+_DIGIT_FIELDS = frozenset({"phone", "account_number", "dob", "zip"})
+_DIGIT_KINDS = frozenset({IdentityKind.PHONE, IdentityKind.ACCOUNT_NUMBER, IdentityKind.DOB})
 _PRIVATE_TAGS = ("NAME", "EMAIL", "PHONE", "ADDRESS", "ACCOUNT", "DOB", "BIRTH", "AGENT")
 _END_REASONS = frozenset({"asked_for_human", "refuses_to_continue", "wrong_person", "other"})
 
@@ -235,8 +237,11 @@ async def submit_identity(args: FlowArgs, fm: FlowManager) -> NodeResult:
     value = _text(args.get("value")) or None
     flux = _transcript(fm)
     nova = _nova_text(fm)
-    fields = _stamp_primary(fm, fields, flux)
-    alternates = _nova_reading(fm, nova)
+    kind = _kind(fm)
+    if kind in _DIGIT_KINDS:
+        value = None  # the model never supplies digits
+    fields = primary_reading(kind, _engine(fm).expect, fields, flux)
+    alternates = _alternates(kind, _engine(fm).expect, fields, flux, nova)
     quote = flux or _text(args.get("quote"))
     turn = Turn(intent=Intent.VALUE, value=value, fields=fields, quote=quote, alternates=alternates)
     return await _apply(fm, turn)
@@ -268,7 +273,8 @@ async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:
             pending = _pending(fm)
             if pending:
                 await _speak(fm, pending)
-            return {"status": "repeated"}, None
+            # NO_RESPONSE: no second LLM run, which would only end silent and repeat again.
+            return {"status": "repeated"}, NO_RESPONSE
         return _clarify_payload(fm), None
     engine = _engine(fm)
     step = engine.aside(answer)
@@ -293,10 +299,14 @@ async def repeat_question(args: FlowArgs, fm: FlowManager) -> NodeResult:
 
 
 async def hold_on(args: FlowArgs, fm: FlowManager) -> NodeResult:
+    """Accepted only when the caller asked to wait. Otherwise repeat the question."""
     del args
     from claire.runtime.turn_guard import arm_silence_watchdog
 
     arm_silence_watchdog(fm)
+    if not _hold_requested(fm):
+        _log_step(fm, "customer hold rejected")
+        return await clarify({}, fm)
     step = _engine(fm).hold()
     return {"status": "holding"}, node_for_step(fm, step)
 
@@ -305,13 +315,8 @@ async def end_call_request(args: FlowArgs, fm: FlowManager) -> NodeResult:
     reason = args.get("reason")
     if reason not in _END_REASONS:
         reason = "other"
-    engine = _engine(fm)
-    engine.abort()
-    fm.state["outcome"] = engine.outcome.value
+    _engine(fm).abort()
     await _remember(fm)
-    from claire.runtime.lifecycle import settle
-
-    await settle(fm, hangup=False)
     return await _finish(fm, GENERIC_GOODBYE, flag=f"end_call:{reason}")
 
 
@@ -474,39 +479,41 @@ async def _apply(fm: FlowManager, turn: Turn) -> NodeResult:
 
 
 async def _run_edits(fm: FlowManager, step: Step) -> Step:
+    """Edit-tag in order; stop at the first failure. Never resent (fail closed)."""
     await _speak(fm, step.say)
     engine = _engine(fm)
-    ok = True
-    question_id = _question_id(engine)
-    client = _tpv(fm)
+    client = fm.state.get("tpv")
+    ok = client is not None
+    fm.state["checking"] = True
     task = asyncio.create_task(_fillers(fm))
     try:
-        for attempt, request in enumerate(step.edits, start=1):
+        for request in step.edits if ok else []:
             try:
-                await client.edit_tag(request, question_id=question_id, attempt=attempt)
+                await client.edit_tag(request)
             except TPVUncertain:
+                _log_step(fm, "edit-tag not acknowledged")
+                ok = False
+                break
+            except Exception as exc:
+                _log(fm, "edit-tag failed: {}", type(exc).__name__)
                 ok = False
                 break
         return engine.on_edit_result(ok)
     finally:
+        fm.state["checking"] = False
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
 
 
 async def _complete(fm: FlowManager, step: Step) -> NodeResult:
+    """The script ended. Say the hold line, close once (finalize inside), then the closing."""
     await _speak(fm, step.say)
-    from claire.runtime.lifecycle import settle
-
-    result = await settle(fm, hangup=False)
-    closing = result.closing or GENERIC_GOODBYE
-    flag = None if result.disposition_id is not None else "disposition_unresolved"
-    if step.outcome is Outcome.INCOMPLETE and flag is None:
-        flag = "customer_incomplete"
-    return await _finish(fm, closing, flag=flag)
+    return await _finish(fm, None, flag=None)
 
 
-async def _finish(fm: FlowManager, text: str, *, flag: str | None) -> NodeResult:
+async def _finish(fm: FlowManager, text: str | None, *, flag: str | None) -> NodeResult:
+    """End the call once. `text` None: the closing finalize produced, if any."""
     async with _lock(fm):
         if fm.state.get("ended"):
             return {"status": "ended"}, NO_RESPONSE
@@ -515,7 +522,24 @@ async def _finish(fm: FlowManager, text: str, *, flag: str | None) -> NodeResult
     from claire.runtime.rep_stage import finish_call
 
     await finish_call(fm, flag or "customer_done")
+    if text is None:
+        text = _closing(fm)
     return {"status": "ended"}, _done_node(text)
+
+
+def _closing(fm: FlowManager) -> str:
+    """The TPV360 closing when finalize sent it; a goodbye for a finished script without
+    one; nothing after an early end, whose last step already said goodbye."""
+    from claire.script.finalize import FinalResult
+
+    result = fm.state.get("final_result")
+    if isinstance(result, FinalResult) and result.closing:
+        return result.closing
+    engine = fm.state.get("engine")
+    outcome = engine.outcome if isinstance(engine, CustomerEngine) else None
+    if outcome in (Outcome.VERIFIED, Outcome.DECLINED):
+        return GENERIC_GOODBYE
+    return ""
 
 
 def _done_node(text: str) -> NodeConfig:
@@ -528,54 +552,72 @@ def _done_node(text: str) -> NodeConfig:
     )
 
 
-def _stamp_primary(fm: FlowManager, fields: dict[str, str], flux: str) -> dict[str, str]:
-    """Digit fields always come from the transcript, never the model's retype."""
-    stamped = dict(fields)
-    kind = _kind(fm)
-    expect = _engine(fm).expect
-    if kind is IdentityKind.PHONE:
-        stamped["phone"] = phone_digits(flux)
-    elif kind is IdentityKind.ACCOUNT_NUMBER:
-        stamped["account_number"] = _account(flux)
-    elif kind is IdentityKind.DOB:
-        stamped["dob"] = _dob(flux)
-    elif kind is IdentityKind.ADDRESS:
-        zip_code = _zip(flux)
-        if zip_code:
-            stamped["zip"] = zip_code
-        if flux.strip() and "street" not in stamped:
-            stamped["street"] = flux.strip()
-    elif kind is IdentityKind.NAME and flux.strip():
-        stamped["name"] = flux.strip()
-    elif kind is IdentityKind.EMAIL and flux.strip():
-        stamped["email"] = flux.strip()
-    if expect is Expect.SPELLING and flux.strip():
-        stamped["spelled"] = flux.strip()
-    return {key: value for key, value in stamped.items() if value}
+def primary_reading(
+    kind: IdentityKind | None,
+    expect: Expect,
+    fields: dict[str, str],
+    flux: str,
+) -> dict[str, str]:
+    """The model's structure, with every digit field replaced from the transcript.
+
+    Names, emails, streets and spelled letters keep the model's clean reading (the raw
+    transcript is an alternate). Phone, account number, ZIP and date of birth never come
+    from the model's retype: it drops digits.
+    """
+    del expect
+    reading = {key: value for key, value in fields.items() if key not in _DIGIT_FIELDS}
+    reading.update(_digit_reading(kind, flux))
+    return {key: value for key, value in reading.items() if value}
 
 
-def _nova_reading(fm: FlowManager, text: str) -> list[dict[str, str]]:
+def _alternates(
+    kind: IdentityKind | None,
+    expect: Expect,
+    primary: dict[str, str],
+    flux: str,
+    nova: str,
+) -> list[dict[str, str]]:
+    """Other readings of the same answer: the raw transcript, then Nova's."""
+    readings: list[dict[str, str]] = []
+    for text in (flux, nova):
+        reading = _text_reading(kind, expect, text)
+        if text is nova:
+            reading.update(_digit_reading(kind, text))
+        reading = {key: value for key, value in reading.items() if value}
+        if reading and reading != primary and reading not in readings:
+            readings.append(reading)
+    return readings
+
+
+def _digit_reading(kind: IdentityKind | None, text: str) -> dict[str, str]:
     if not text.strip():
-        return []
-    kind = _kind(fm)
-    expect = _engine(fm).expect
-    reading: dict[str, str] = {}
+        return {}
     if kind is IdentityKind.PHONE:
-        reading["phone"] = phone_digits(text)
-    elif kind is IdentityKind.ACCOUNT_NUMBER:
-        reading["account_number"] = _account(text)
-    elif kind is IdentityKind.DOB:
-        reading["dob"] = _dob(text)
-    elif kind is IdentityKind.NAME:
-        reading["name"] = text.strip()
-    elif kind is IdentityKind.EMAIL:
-        reading["email"] = text.strip()
-    elif kind is IdentityKind.ADDRESS:
-        reading.update(_address_from_nova(text))
+        return {"phone": phone_digits(text)}
+    if kind is IdentityKind.ACCOUNT_NUMBER:
+        return {"account_number": _account(text)}
+    if kind is IdentityKind.DOB:
+        return {"dob": _dob(text)}
+    if kind is IdentityKind.ADDRESS:
+        zip_code = _zip(text)
+        return {"zip": zip_code} if zip_code else {}
+    return {}
+
+
+def _text_reading(kind: IdentityKind | None, expect: Expect, text: str) -> dict[str, str]:
+    """A raw reading for the non-digit parts. The engine keeps it only if it matches."""
+    spoken = text.strip()
+    if not spoken:
+        return {}
     if expect is Expect.SPELLING:
-        reading["spelled"] = text.strip()
-    reading = {key: value for key, value in reading.items() if value}
-    return [reading] if reading else []
+        return {"spelled": spoken}
+    if kind is IdentityKind.NAME:
+        return {"name": spoken}
+    if kind is IdentityKind.EMAIL:
+        return {"email": spoken}
+    if kind is IdentityKind.ADDRESS:
+        return _address_from_nova(spoken)
+    return {}
 
 
 def _address_from_nova(text: str) -> dict[str, str]:
@@ -599,7 +641,10 @@ def _account(text: str) -> str:
 
 
 def _dob(text: str) -> str:
+    """Eight digits said one by one are MM DD YYYY (US callers); other forms pass through."""
     spoken = _spoken_digits(text).strip()
+    if re.fullmatch(r"\d{8}", spoken):
+        return f"{spoken[:2]}/{spoken[2:4]}/{spoken[4:]}"
     return spoken or text.strip()
 
 
@@ -615,7 +660,8 @@ def _spoken_digits(text: str) -> str:
             parts.append(_DIGIT_WORDS[token.strip()])
         else:
             parts.append(token)
-    return "".join(parts)
+    # "6 2 7 0 1" (digits said one by one) is one number. Shorter runs stay apart.
+    return _DIGIT_RUN.sub(lambda m: m.group(0).replace(" ", ""), "".join(parts))
 
 
 def _nova_text(fm: FlowManager) -> str:
@@ -697,11 +743,6 @@ def _kind(fm: FlowManager) -> IdentityKind | None:
     if question is None:
         return None
     return question.identity
-
-
-def _question_id(engine: CustomerEngine) -> int:
-    question = engine.current_question
-    return question.question_id if isinstance(question, Question) else 0
 
 
 def _node_name(step: Step) -> str:
@@ -804,7 +845,7 @@ async def _fillers(fm: FlowManager) -> None:
     for at, text in filler_schedule(_settings(fm).filler_after_ms):
         await asyncio.sleep(at - elapsed)
         elapsed = at
-        if text == FILLER or True:
+        if text != FILLER:  # the hold line already said "one moment"
             await _speak(fm, text)
 
 
@@ -819,21 +860,10 @@ async def _hold_wait(fm: FlowManager) -> None:
         return
     if fm.state.get("ended") or not fm.state.get("holding"):
         return
-    async with _lock(fm):
-        if fm.state.get("ended"):
-            return
-        fm.state["ended"] = True
     fm.state["holding"] = False
-    engine = fm.state.get("engine")
-    if isinstance(engine, CustomerEngine) and not engine.finished:
-        engine.abort()
-    from claire.runtime.lifecycle import settle
-
-    await settle(fm, hangup=False)
-    from claire.runtime.rep_stage import finish_call, hang_up
-
-    await finish_call(fm, "idle_timeout")
-    await hang_up(fm, GENERIC_GOODBYE)
+    _engine(fm).abort()
+    result = await _finish(fm, GENERIC_GOODBYE, flag="idle_timeout")
+    await surface_customer(fm, result)
 
 
 async def _tune(action: dict[str, Any], fm: FlowManager) -> None:
@@ -866,6 +896,10 @@ async def _remember_prompt(action: dict[str, Any], fm: FlowManager) -> None:
 async def _guard_statement(action: dict[str, Any], fm: FlowManager) -> None:
     text = action.get("text")
     fm.state["guarded_say"] = text if isinstance(text, str) else ""
+    # An overlap from an earlier line must not repeat this one.
+    take = getattr(fm.state.get("speech"), "take_overlap", None)
+    if callable(take):
+        take()
 
 
 async def _arm_nova(action: dict[str, Any], fm: FlowManager) -> None:
@@ -907,7 +941,3 @@ def _log_step(fm: FlowManager, message: str) -> None:
     if not isinstance(call_sid, str):
         call_sid = ""
     logger.bind(call_sid=call_sid).info(message)
-
-
-def policy_for(fm: FlowManager) -> Any:
-    return disposition_policy(_settings(fm))

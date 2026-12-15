@@ -133,8 +133,6 @@ async def test_exact_requests(monkeypatch: pytest.MonkeyPatch, redis: FakeAsyncR
             lead = await call.validate_lead(161, "AG7", "REF1")
             await call.edit_tag(
                 EditTagRequest(lead_id=5, field_id=21, meta_key="email", value="ada@example.com"),
-                question_id=4,
-                attempt=1,
             )
             await call.save_answer(
                 SaveAnswer(
