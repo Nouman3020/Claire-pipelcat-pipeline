@@ -48,19 +48,30 @@ The engine (`claire/script/engine.py`, tested in `tests/acceptance/test_engine.p
 | --- | --- | --- | --- |
 | `submit_answer` | always | `intent` (yes / no / unclear), `value` (optional correction, e.g. "no, it's x@y.com"), `quote` | `Turn(intent, value)` |
 | `submit_identity` | expect VALUE or SPELLING | any of `name, street, unit, city, county, state, zip, phone, email, dob, account_number, spelled, value`, plus `quote` | `Turn(intent=VALUE, fields=...)` |
-| `clarify` | always | `question` | no engine call; returns the rendered current question and plan tags so the LLM answers in ONE sentence, then the current prompt is repeated |
-| `repeat_question` | always | none | `engine.repeat()` |
+| `answer_question` | always | `topic`: who, why, tpv360, rate, term, monthly_fee, cancellation_fee, call_length, recording, contact, small_talk, explain_question, repeat, other | code speaks a fixed answer built from the script's plan tags (`claire/runtime/asides.py`), then the pending question again (`engine.aside`); `repeat` -> `engine.repeat()`; `other` -> "I'm sorry, I can't help with that on this call, but {brand} customer support can, at {number}." After 3 side questions on one question: "Let's continue with the verification." The model never writes the answer. |
+| `hold_on` | always | none | accepted only with a hold phrase in the transcript; otherwise the question is repeated |
 | `end_call_request` | always | `reason` (asked_for_human, refuses_to_continue, wrong_person, other) | `engine.abort()`; outcome incomplete; flag |
 
-Rep-stage ID nodes expose only `clarify`, `hold_on`, and `end_call_request`. Code calls `submit_client_id`, `submit_agent_id`, and `submit_lead_reference`; the model does not. Handover adds `customer_ready`. At most 4 tools are visible at once.
+Rep-stage ID nodes expose only `clarify`, `hold_on`, and `end_call_request`. Code calls `submit_client_id`, `submit_agent_id`, and `submit_lead_reference`; the model does not. Handover adds `customer_ready`. At most 5 tools are visible at once.
 
 ### Identity checks (local, no TPV call)
 
-- **Name:** first and last name of the record; middle names, titles and order ignored. Sounds-alike passes (Jaro-Winkler >= `TPV360_NAME_CONFIRMATION_THRESHOLD` 0.85, or same Metaphone/NYSIIS code). Otherwise Claire asks to spell only the weak part ("Could you spell your last name?"). First name only -> "Could you please tell me your full name, first and last?"
-- **Address:** any order, any pieces, across several turns. Required: street (house number + street name), state, ZIP (`ADDRESS_REQUIRED_PARTS`). Missing parts are asked for by name ("And what is the street address and state?"). Suffixes and directions are normalised (St = Street, N = North). Optional parts (unit, city, county) are flagged if different but never block. A required part that differs is re-asked once.
+Every identity question allows `TPV360_IDENTITY_MAX_TRIES` (3) wrong answers; after the last one the
+negative path runs (decline on a stop question). A partial answer (first name only, some address
+parts missing) is not a wrong try: Claire asks for what is missing. Only the fields in
+`TPV360_EDITABLE_IDENTITIES` (default `email`) are offered an update, even when TPV360 marks more
+fields editable; any other field that is still wrong after the tries is declined.
+
+**No customer detail is said before it is verified:** statements (the greeting) and closing
+messages leave out every customer tag (name, address, phone, email, account number, date of birth)
+until the caller has given and confirmed that detail on this call ("Hi, [FIRST NAME] This
+verification" is said "Hi. This verification"). A question that asks to confirm a value keeps it.
+
+- **Name:** first and last name of the record; middle names, titles and order ignored. Sounds-alike passes (Jaro-Winkler >= `TPV360_NAME_CONFIRMATION_THRESHOLD` 0.85, or same Metaphone/NYSIIS code). Otherwise Claire asks to spell only the weak part ("Could you spell your last name?"), and once more if the spelling does not match ("Sorry, I didn't quite get that. Could you spell your last name once more, slowly?"). First name only -> "Could you please tell me your full name, first and last?" (not a wrong try).
+- **Address:** any order, any pieces, across several turns. Required: street (house number + street name), state, ZIP (`ADDRESS_REQUIRED_PARTS`). Missing parts are asked for by name ("And what is the street address and state?"). Suffixes and directions are normalised (St = Street, N = North). Optional parts (unit, city, county) are flagged if different but never block. A required part that differs is re-asked ("I may have misheard. Could you repeat the street address, please?"), then once more, slower; the third wrong answer declines.
 - **Name, stricter case:** a heard name that only extends the record ("Priyanka" for "Priya", "Jonathan" for "Jon") is not a match; Claire asks to spell it.
-- **Account number:** letters and digits only (dashes, spaces, case ignored; spoken digits understood). A mismatch is re-asked once.
-- **Phone:** last 10 digits; spoken words and "double/triple" understood. **Email:** spoken "at/dot" normalised; a mismatch asks for spelling. **Date of birth:** any common format.
+- **Account number:** letters and digits only (dashes, spaces, case ignored; spoken digits understood). A mismatch is re-asked, then once more digit by digit; the third wrong answer declines (or, if account updates are allowed, goes to the correction read-back).
+- **Phone:** last 10 digits; spoken words and "double/triple" understood. **Email:** spoken "at/dot" normalised; a mismatch asks for spelling; a spelled email that still differs is a new email: read back (spelled), permission, **edit-tag**, then the script continues. **Date of birth:** any common format.
 
 A failed identity check (or a "no") follows the four is_editable x continue_on_negative cases (`docs/TPV360_CONTRACT.md`). A correction always goes: capture -> read back (spelled for email and names) -> permission -> **edit-tag** -> local tags updated only after the ack.
 
