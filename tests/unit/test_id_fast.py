@@ -116,7 +116,7 @@ async def test_question_reaches_clarify_and_does_not_call_tpv() -> None:
     pushed = await _drive(fm, "who is this")
     assert len(pushed) == 1
     result, node = await clarify({}, fm)
-    assert node is None
+    assert node is NO_RESPONSE  # code spoke; no second LLM run
     assert result == {"status": "repeated"}
     assert REPEAT_FALLBACK in _queued_text(fm)
     assert ASK_CLIENT in _queued_text(fm)

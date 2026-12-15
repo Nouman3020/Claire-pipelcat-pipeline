@@ -33,3 +33,12 @@ def test_account_number_ignores_dashes_spaces_case_and_spoken_digits():
     assert match_account("ab-12", "A B 1 2")
     assert not match_account("56320650-374-5", "56320650-374-6")
     assert not match_account("", "")
+
+
+def test_email_digits_said_as_words():
+    record = "steve-parker7@gmail.com"
+    assert match_email(record, "steve dash parker seven at gmail dot com")
+    assert match_email(record, "s t e v e dash p a r k e r seven at gmail dot com")
+    # Words that only contain a number word, and spelled letters "o", stay as they are.
+    assert normalize_email("someone at x dot com") == "someone@x.com"
+    assert normalize_email("j o h n at x dot com") == "john@x.com"

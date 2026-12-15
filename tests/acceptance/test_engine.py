@@ -86,9 +86,14 @@ def test_one_weak_part_spells_only_that_part(engine):
     assert step.say == P.ASK_SPELL.format(part="last name")
 
 
-def test_wrong_spelling_on_non_editable_stop_question_declines(engine):
+def test_wrong_spelling_on_non_editable_stop_question_declines_after_three_tries(engine):
+    """Three tries in all: the name, a spelling, one more spelling. Then decline."""
     engine.start()
-    engine.handle(value(name="Rahul Verma"))
+    step = engine.handle(value(name="Rahul Verma"))
+    assert step.say == P.ASK_SPELL.format(part="full name")
+    step = engine.handle(value(spelled="R A H U L V E R M A"))
+    assert step.say == P.ASK_SPELL_AGAIN.format(part="full name")
+    assert not step.done
     step = engine.handle(value(spelled="R A H U L V E R M A"))
     assert step.done and step.outcome == Outcome.DECLINED
     assert step.say == P.HOLD_DECLINE
@@ -123,11 +128,14 @@ def test_address_in_one_go(engine):
     assert step.question_key == "5001:4"
 
 
-def test_address_mismatch_is_re_asked_once_then_declines(engine):
+def test_address_mismatch_gets_three_tries_then_declines(engine):
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     step = engine.handle(value(street="125 Main St", state="IL", zip="62701"))
     assert step.say == P.ADDRESS_REPEAT.format(parts="street address")
+    step = engine.handle(value(street="125 Main St"))
+    assert step.say == P.ADDRESS_REPEAT_SLOW.format(parts="street address")
+    assert not step.done
     step = engine.handle(value(street="125 Main St"))
     assert step.outcome == Outcome.DECLINED
     assert "address_mismatch:5001:3" in engine.flags
@@ -312,3 +320,85 @@ def test_abort_and_handle_after_finish(engine):
     assert engine.finished
     with pytest.raises(RuntimeError):
         engine.handle(YES)
+
+
+# ----------------------------------------------------------------- three tries, update policy
+
+
+def test_name_right_on_the_third_try_passes(engine):
+    engine.start()
+    engine.handle(value(name="Rahul Verma"))
+    engine.handle(value(spelled="R A H U L V E R M A"))
+    step = engine.handle(value(spelled="P R I Y A S H A R M A"))
+    assert step.question_key == "5001:3"
+    assert answers(engine) == [(2, "Verified")]
+
+
+def test_first_name_only_is_not_a_wrong_try(engine):
+    engine.start()
+    for _ in range(3):
+        step = engine.handle(value(name="Priya"))
+        assert step.say == P.ASK_FULL_NAME
+    step = engine.handle(value(name="Priya Sharma"))
+    assert step.question_key == "5001:3"
+
+
+def test_missing_address_parts_are_not_wrong_tries(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    step = engine.handle(value(zip="62701"))
+    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address and state")
+    step = engine.handle(value(state="Illinois"))
+    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address")
+    step = engine.handle(value(street="125 Main St"))  # wrong street: try 1
+    assert step.say == P.ADDRESS_REPEAT.format(parts="street address")
+    step = engine.handle(value(street="123 Main Street"))
+    assert step.question_key == "5001:4"
+
+
+def test_policy_can_refuse_address_updates_even_when_the_script_allows_them(raw_lead):
+    from claire.domain.models import IdentityKind
+
+    engine = CustomerEngine(
+        load_lead(raw_lead),
+        EngineSettings(vary_acknowledgements=False, editable_kinds=frozenset({IdentityKind.EMAIL})),
+    )
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    engine.handle(value(street="9 Elm Road", state="IL", zip="62701"))
+    engine.handle(value(street="9 Elm Road"))
+    step = engine.handle(value(street="9 Elm Road"))
+    assert step.done and step.outcome == Outcome.DECLINED  # no read-back, no update offer
+    assert not step.edits
+
+
+# ----------------------------------------------------------------- unverified details unsaid
+
+
+def test_closing_leaves_out_a_name_that_was_not_verified(raw_lead):
+    import asyncio
+
+    from claire.script.finalize import finalize
+    from claire.script.loader import DispositionPolicy
+
+    class Port:
+        async def save_answer(self, answer) -> None: ...
+
+        async def verification(self, reference_id, call_id, disposition_id, call_dropped):
+            return None
+
+    engine = CustomerEngine(load_lead(raw_lead), EngineSettings(vary_acknowledgements=False))
+    engine.start()
+    assert engine.withheld_tags() >= {"[CUSTOMER_NAME]"}
+    res = asyncio.run(
+        finalize(engine.script, [], Outcome.VERIFIED, call_sid="CA1", lead_reference="L",
+                 port=Port(), policy=DispositionPolicy(), withheld=engine.withheld_tags())
+    )  # fmt: skip
+    assert res.closing == "Thank you. Your enrollment is verified. Goodbye."
+    engine.handle(value(name="Priya Sharma"))
+    assert "[CUSTOMER_NAME]" not in engine.withheld_tags()
+    res = asyncio.run(
+        finalize(engine.script, [], Outcome.VERIFIED, call_sid="CA1", lead_reference="L",
+                 port=Port(), policy=DispositionPolicy(), withheld=engine.withheld_tags())
+    )  # fmt: skip
+    assert res.closing.startswith("Thank you, Priya")

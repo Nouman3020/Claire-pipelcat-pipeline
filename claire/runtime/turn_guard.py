@@ -134,9 +134,9 @@ async def _start_deferred(flow: Any) -> None:
 
             await customer_hold({}, flow)
             return
-        from claire.runtime.customer_stage import clarify as customer_clarify
+        from claire.runtime.customer_stage import repeat_fallback
 
-        await customer_clarify({}, flow)
+        await repeat_fallback(flow)
         return
     if (
         kind

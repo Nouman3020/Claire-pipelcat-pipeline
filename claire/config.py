@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BeforeValidator, Field, SecretStr, ValidationError
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from claire.domain.models import IdentityKind
 from claire.script.engine import EngineSettings
 from claire.script.loader import DispositionPolicy
 
@@ -67,6 +68,26 @@ def _address_parts(value: object) -> tuple[str, ...]:
     if not parts or any(part not in _ADDRESS_PARTS for part in parts):
         raise ValueError(
             "ADDRESS_REQUIRED_PARTS must list only street, unit, city, county, state, zip"
+        )
+    return tuple(parts)
+
+
+_IDENTITY_NAMES = ("name", "address", "phone", "email", "dob", "account_number")
+
+
+def _editable_identities(value: object) -> tuple[str, ...]:
+    """Comma list of identity fields Claire may offer to update. Empty: none."""
+    if isinstance(value, str):
+        parts = [part.strip().lower() for part in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(part).strip().lower() for part in value]
+    else:
+        raise ValueError("TPV360_EDITABLE_IDENTITIES must be a comma-separated list")
+    parts = [part for part in parts if part]
+    if any(part not in _IDENTITY_NAMES for part in parts):
+        raise ValueError(
+            "TPV360_EDITABLE_IDENTITIES must list only name, address, phone, email, dob, "
+            "account_number"
         )
     return tuple(parts)
 
@@ -165,7 +186,12 @@ class Settings(BaseSettings):
 
     rep_max_attempts: int = Field(default=3, ge=1)
     tpv360_name_confirmation_threshold: float = Field(default=0.85, ge=0, le=1)
-    tpv360_identity_max_attempts: int = Field(default=3, ge=1)
+    tpv360_identity_max_attempts: int = Field(default=3, ge=1)  # read-back corrections
+    tpv360_identity_max_tries: int = Field(default=3, ge=1)  # wrong answers before declining
+    # Identity fields Claire may offer to update when the script marks them editable.
+    tpv360_editable_identities: Annotated[
+        tuple[str, ...], NoDecode, BeforeValidator(_editable_identities)
+    ] = ("email",)
     tpv360_identity_max_unclear: int = Field(default=3, ge=1)
     address_required_parts: Annotated[
         tuple[str, ...], NoDecode, BeforeValidator(_address_parts)
@@ -220,6 +246,10 @@ def engine_settings(settings: Settings | None = None) -> EngineSettings:
         name_threshold=selected.tpv360_name_confirmation_threshold,
         max_unclear=selected.tpv360_identity_max_unclear,
         correction_max_attempts=selected.tpv360_identity_max_attempts,
+        identity_max_tries=selected.tpv360_identity_max_tries,
+        editable_kinds=frozenset(
+            IdentityKind(kind) for kind in selected.tpv360_editable_identities
+        ),
         address_required=selected.address_required_parts,
         introduction=selected.tpv360_customer_introduction,
     )

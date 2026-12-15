@@ -18,6 +18,7 @@ ASSUMED (not seen yet): question_conditions: [{"leadId", "questionId", "answer"}
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -107,19 +108,47 @@ def _tag_values(script: LeadScript, lead_id: int | None) -> dict[str, str]:
     return values
 
 
-def render(script: LeadScript, text: str, lead_id: int | None = None) -> str:
+_GAP = "\x00"
+
+
+def render(
+    script: LeadScript,
+    text: str,
+    lead_id: int | None = None,
+    withheld: Collection[str] = (),
+) -> str:
     """Replace every [TAG] with the lead's current value (null -> empty) and tidy spacing.
-    Unknown tag -> ScriptPreflightError."""
+    Unknown tag -> ScriptPreflightError.
+
+    `withheld` tags render as nothing, and the sentence around them is tidied:
+    "Hi, [NAME] This verification" -> "Hi. This verification".
+    """
     values = _tag_values(script, lead_id)
 
     def sub(m: re.Match) -> str:
         if m.group(0) not in values:
             raise ScriptPreflightError(f"unresolved tag {m.group(0)}")
+        if m.group(0) in withheld:
+            return _GAP
         return values[m.group(0)]
 
     out = TAG.sub(sub, text)
+    out = re.sub(rf",\s*{_GAP}\s*(?=[A-Z])", ". ", out)  # "Hi, <name> This" -> "Hi. This"
+    out = re.sub(rf"[,]?\s*{_GAP}\s*(?=[.?!,])", "", out)  # "Thanks, <name>." -> "Thanks."
+    out = out.replace(_GAP, "")
     out = re.sub(r"\s+([.,?!])", r"\1", out)
     return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def customer_tags(script: LeadScript) -> dict[str, IdentityKind]:
+    """Enrollment tags that hold a customer's identity detail, with the detail's kind."""
+    out: dict[str, IdentityKind] = {}
+    for tags in script.enrollment.values():
+        for tag, meta in tags.items():
+            kind = _identity_of(f"{tag} {meta.label}")
+            if kind is not None:
+                out[tag] = kind
+    return out
 
 
 def apply_edits(script: LeadScript, lead_id: int, field_id: int, changes: dict[str, str]) -> None:

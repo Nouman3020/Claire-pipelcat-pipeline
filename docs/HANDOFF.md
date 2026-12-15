@@ -19,46 +19,42 @@ Read this at the start of every session, after `CLAUDE.md`. Update the "Current 
 | 8 | Scenario tests (hang-ups, silence, noise, corrections) | not started |
 | 9 | Deploy to a server (Caddy HTTPS, prod `.env`, status-callback setup) | not started |
 
-Branch: `phase-6-customer-stage`. Phase 6 code is complete and the suite is green (392 tests,
-ruff clean). Not yet live-tested.
+Phase 6 merged to `main` (PR #7, 15 Dec). First live call (15 Dec): rep stage passed, customer
+stage ran, decline written once (2 saves, verification, one disconnected). It declined because the
+name check allowed only one spelling; the user then asked for the changes below.
 
-What Phase 6 now does (review of the Copilot wip done 15 Dec; kept what was right, fixed the rest):
-- `customer_ready` starts `CustomerEngine`; every `Step` becomes one Flows node that speaks
-  `step.say` word for word (`customer_stage.py`). LLM text is dropped in every `customer_*` node.
-- Yes/no fast path (no LLM). Nova stays open on value/spelling steps; Nova and the raw transcript
-  go in as `Turn.alternates`. Digit fields (phone, account, ZIP, DOB) come only from the
-  transcript; name/email/street keep the model's clean reading (`primary_reading`).
-- **Single close path**: finalize (save-answers, verification) runs INSIDE `close_call`, after
-  `claim_finalize`, in one shielded task (`close_from_flow`). A hang-up during the closing waits
-  for that task and never writes twice; the runner is cancelled only after the writes.
-  `media_closed()` in `call.py` is the hang-up entry point.
-- Edit-tag: receipt key hashes the value; any error (not only `TPVUncertain`) fails closed and
-  is never resent. `hold_on` needs a hold phrase. Status flags: `disposition_unresolved`,
-  `commit_failed`, `verification_failed`.
-- Bugs the new end-to-end tests found and that are fixed: the speech gate missed tool calls when
-  `FunctionCallsStartedFrame` (a system frame) overtook the response start, and spoke "Sorry, let
-  me repeat that" over handled turns (timing-dependent, rep stage too); `cancel_call_tasks` could
-  cancel the task ending the call (goodbye lost); spoken ZIPs ("six two seven zero one") were
-  missed; saved keys were read from a test-only attribute.
-- Tests: `tests/unit/test_customer_call.py` drives the real script through real Pipecat objects
-  (`customer_call_harness.py`: only the LLM's tool choice, Nova text, TPV360, Redis and TTS are
-  fake): happy path (16 saves in order, one verification, one disconnected 279), zero-LLM yes,
-  Nova fixing a dropped account digit, email correction, decline 281, hang-up mid-script, hang-up
-  during finalize, edit-tag failure, hold rules, end-call request.
-
-Watch in the live test: the rep-stage empty `clarify` fallback returns `None` (runs the LLM once
-more); the customer stage returns `NO_RESPONSE`. If the rep stage ever repeats itself twice, make
-it the same.
+Branch: `phase-6b-customer-ux` (from `main`). Suite green (409 tests, ruff clean). Not yet
+live-tested. Changes, all asked for by the user on 15 Dec:
+- **No customer detail spoken before it is verified** (statements and closings): the greeting
+  is "Hi. This verification..." with no name (`loader.render(withheld=)`,
+  `CustomerEngine.withheld_tags()`).
+- **Three tries** per identity question (`TPV360_IDENTITY_MAX_TRIES=3`): name = say + 2
+  spellings; phone/account/DOB/address re-asked twice (second time slower). Partial answers are
+  not tries; Claire asks for the missing mandatory parts.
+- **Update policy** `TPV360_EDITABLE_IDENTITIES` (default `email`): a new email is read back,
+  permission asked, edit-tag sent, script continues. Address and account number are not
+  updated; still wrong after 3 tries -> decline 281 (user: "if completely incorrect, terminate").
+- **Side questions** (`answer_question(topic)`, `claire/runtime/asides.py`): the model picks a
+  topic; code says a fixed answer from the script's plan tags (rate, term, fees, support number,
+  who/why/TPV360, call length, small talk), then repeats the question. Unknown -> "I can't help
+  with that on this call, but {brand} customer support can, at {number}." Never invented.
+- Rep `clarify` and customer repeat fallback return `NO_RESPONSE` (no second LLM run).
+- Logs: customer turns labelled `stage=customer`; settle log shows `disposition=` and `saved=`.
 
 ## Next steps
 
-1. Live test (user): `docker compose --profile dev up -d --build claire`, call the Twilio number,
-   rep stage 161 / A1309 / 1010000000222, then answer as the customer with the real test lead's
-   details on newdev. Read the logs (command in CLAUDE.md). Check: answers saved, verification
-   sent, exactly one disconnected with disposition 279, closing spoken.
-2. Also try live: one "no" (decline 281), one hang-up mid-script, one email correction.
-3. When a full call verifies end to end, merge Phase 6 to `main`. Then Phase 9 (deploy to the
-   AWS Ubuntu server); Phase 7 latency tuning can run on the server.
+1. Live test (user) on this branch: rebuild (`docker compose --profile dev up -d --build`), call,
+   rep stage 161 / A1309 / 1010000000222, then the customer part with the newdev lead's real
+   details. Check: no name in the greeting; a wrong name gets 3 tries; side questions answered and
+   the question repeated; full call -> 16 saves, verification, one disconnected 279.
+2. Test leads: 1010000000222 is used up (TPV360 "Invalid Lead" since the 15 Dec decline).
+   1010000000223 (given 15 Dec) also returns "Invalid Lead" for 161 / A1309 (both cases); waiting
+   on TPV360 to check its agent/status. Check any lead before calling:
+   `uv run python scripts/capture_lead.py --client 161 --agent A1309 --lead <ref>`.
+   Pre-call check of lead 223's persona found and fixed two matching bugs (record street with no
+   house number; "seven" in a spoken email).
+3. When a full call verifies, open a PR `phase-6b-customer-ux` -> `main` and merge. Then Phase 9
+   (AWS Ubuntu deploy).
 
 ## Phase 6 requirements (approved)
 

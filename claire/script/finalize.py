@@ -8,11 +8,13 @@ Rules:
   replays). The first failure stops the commit (COMMIT_FAILED) and verification is not sent.
 - verification: callDropped "yes" only for customerhangup.
 - The closing message (rendered from closingScripts) is returned only when the verification was
-  acknowledged and the category is verified or decline.
+  acknowledged and the category is verified or decline. `withheld` customer details (not verified
+  on this call) are left out of it.
 """
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from enum import StrEnum
 from typing import Protocol
 
@@ -63,6 +65,7 @@ async def finalize(
     policy: DispositionPolicy,
     hangup: bool = False,
     already_saved: set[str] | None = None,
+    withheld: Collection[str] = (),
 ) -> FinalResult:
     if outcome == Outcome.VERIFIED:
         category = "verified"
@@ -112,9 +115,9 @@ async def finalize(
 
     closing = ""
     if category == "verified":
-        closing = for_speech(render(script, script.verification_message))
+        closing = for_speech(render(script, script.verification_message, withheld=withheld))
     elif category == "decline":
-        closing = for_speech(render(script, script.decline_message))
+        closing = for_speech(render(script, script.decline_message, withheld=withheld))
     return FinalResult(
         status=FinalStatus.FINALIZED,
         category=category,
