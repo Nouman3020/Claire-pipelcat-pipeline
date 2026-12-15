@@ -5,7 +5,8 @@ The LLM extracts whatever parts it heard into Turn.fields; `AddressSlots.merge` 
 value per part; `check_address` compares the parts heard so far with the record.
 
 Rules (docs/FLOW.md, "Address"):
-- Required parts (default): street (house number AND street name), state, zip.
+- Required parts (default): street (house number AND street name), state, zip. A record street
+  without a house number ("Maryland Renaissance Festival") needs only the street name.
 - Optional parts (unit, city, county) are compared only if given; a mismatch there is flagged but
   never blocks a pass.
 - street: house numbers equal; street names equal after normalising suffixes and directions
@@ -278,9 +279,11 @@ def _part_equal(part: str, record: Address, heard: Address) -> bool:
     return a == b or (bool(a and b) and jellyfish.jaro_winkler_similarity(a, b) >= STREET_THRESHOLD)
 
 
-def _street_complete(heard: Address) -> bool:
+def _street_complete(heard: Address, record: Address) -> bool:
+    """Name always; the house number only when the record's street has one."""
     number, name = split_street(heard.street)
-    return bool(number and name)
+    record_number, _ = split_street(record.street)
+    return bool(name and (number or not record_number))
 
 
 def check_address(
@@ -290,7 +293,7 @@ def check_address(
     for part in PARTS:
         value = getattr(heard, part)
         if part in required:
-            if not value or (part == "street" and not _street_complete(heard)):
+            if not value or (part == "street" and not _street_complete(heard, record)):
                 missing.append(part)
             elif not _part_equal(part, record, heard):
                 mismatched.append(part)

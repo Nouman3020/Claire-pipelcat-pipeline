@@ -4,6 +4,7 @@ from claire.matching.address import (
     Address,
     AddressSlots,
     AddressStatus,
+    address_from_parts,
     check_address,
     parse_record,
 )
@@ -73,3 +74,28 @@ def test_clear_drops_mismatched_parts_for_a_re_ask():
     slots.merge({"street": "125 Main St", "state": "IL", "zip": "62701"})
     slots.clear(["street"])
     assert slots.heard.street is None and slots.heard.zip == "62701"
+
+
+def test_record_street_without_a_house_number_needs_only_the_name():
+    """A venue or rural address: the record has no house number, so none is required."""
+    record = address_from_parts(
+        {
+            "service_address_1": "Maryland Renaissance Festival",
+            "service_city": "Annapolis",
+            "service_state": "Maryland",
+            "service_zipcode": "21401",
+        }
+    )
+    heard = Address(street="Maryland Renaissance Festival", state="MD", zip="21401")
+    assert check_address(record, heard).status == AddressStatus.MATCH
+    wrong = Address(street="Baltimore Harbor Festival", state="MD", zip="21401")
+    assert check_address(record, wrong).status == AddressStatus.MISMATCH
+
+
+def test_record_with_a_house_number_still_requires_it():
+    record = address_from_parts(
+        {"service_address_1": "123 Main Street", "service_state": "IL", "service_zipcode": "62701"}
+    )
+    heard = Address(street="Main Street", state="IL", zip="62701")
+    check = check_address(record, heard)
+    assert check.status == AddressStatus.NEED_MORE and check.missing == ["street"]

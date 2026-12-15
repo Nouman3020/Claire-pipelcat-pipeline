@@ -18,6 +18,13 @@ _EMAIL_WORDS = [
 ]
 
 
+_NUMBER_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}  # fmt: skip
+_EMAIL_DIGITS = r"(?<![a-z])(" + "|".join(_NUMBER_WORDS) + r")(?![a-z])"
+
+
 def phone_digits(value: str) -> str:
     words = re.split(r"[\s,.\-()]+", value.lower())
     out = []
@@ -44,6 +51,8 @@ def normalize_email(value: str) -> str:
     v = " " + value.strip().lower() + " "
     for pattern, repl in _EMAIL_WORDS:
         v = re.sub(pattern, repl, v)
+    # "parker seven" -> "parker7". Only whole number words: "o"/"oh" are letters when spelled.
+    v = re.sub(_EMAIL_DIGITS, lambda m: _NUMBER_WORDS[m.group(1)], v)
     return re.sub(r"\s+", "", v)
 
 
