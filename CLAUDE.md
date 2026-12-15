@@ -54,3 +54,16 @@ calls). Then `docs/FLOW.md` (the call flow), `docs/TPV360_CONTRACT.md` (the API)
   Twilio number webhook: `https://<ngrok domain>/twilio/voice`, POST)
 - Logs: `docker compose logs --since 15m claire | grep -E "claire\.(observability|runtime|tpv)|ERROR|Traceback" | grep -vE "transcript chars|mute_(on|off)"`
 - Test IDs on newdev: client 161, agent A1309, lead 1010000000222 (all test data).
+
+## Working with the user (Nauman)
+- Explain simply, one step at a time, with exact commands for his Mac terminal (zsh, uv, Docker
+  Desktop). He runs live test calls himself and pastes results; you can also read the Claire logs
+  directly after a call.
+- Big changes: show a short plan and wait for his OK before editing.
+- At the end of each step: update "Current state" and "Next steps" in `docs/HANDOFF.md` and commit,
+  so a new session continues exactly where this one stopped.
+- When TPV360 or compliance answers an open question (hang-up disposition, billing address edits,
+  account_number metaKey, transcripts, agent list endpoint), record it in `docs/OPEN_ITEMS.md` and
+  apply it.
+- If something seems undecided, check `docs/HANDOFF.md` and `docs/OPEN_ITEMS.md` first; ask only
+  if it isn't settled there.
