@@ -90,6 +90,21 @@ async def test_a_name_the_hinted_recognizer_wrote_as_the_record_is_spelled() -> 
 
 
 @pytest.mark.asyncio
+async def test_a_spelling_said_naturally_passes() -> None:
+    """Live call 15 Dec (lead 227): "Steve, S-T-E-V-E" failed twice and the call declined."""
+    async with CustomerCall() as call:
+        await _to_name(call)
+        said = await call.turn("Maria Sharma", plan=identity(name="Maria Sharma"))
+        assert P.ASK_SPELL.format(part="first name") in said
+        said = await call.turn(
+            "It's Priya, P-R-I-Y-A.",
+            plan=identity(spelled="Priya, P-R-I-Y-A"),
+            nova="Priya P R I Y A",
+        )
+        assert "full address" in said
+
+
+@pytest.mark.asyncio
 async def test_a_name_both_recognizers_heard_passes_at_once() -> None:
     async with CustomerCall() as call:
         await _to_name(call)

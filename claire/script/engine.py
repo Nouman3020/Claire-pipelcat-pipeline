@@ -45,7 +45,13 @@ from claire.matching.identity import (
     normalize_email,
     phone_digits,
 )
-from claire.matching.name import NameVerdict, match_name, match_spelled
+from claire.matching.name import (
+    NameVerdict,
+    letter_runs,
+    letters,
+    match_name,
+    spelled_readings,
+)
 from claire.script import loader
 from claire.script import phrases as P
 from claire.speech import alnum, for_speech, say_digits, say_email, spell_out
@@ -237,7 +243,7 @@ class CustomerEngine:
                 return False
             if kind == IdentityKind.EMAIL:
                 return normalize_email(spelled) == normalize_email(self._spell_target)
-            return match_spelled(self._spell_target, spelled)
+            return self._spelled_name(q, spelled, t)
         if self._phase == Phase.ADDRESS or (
             self._phase == Phase.ASK and kind == IdentityKind.ADDRESS
         ):
@@ -365,9 +371,21 @@ class CustomerEngine:
                 self._mismatches += 1
                 return self._negative(q, candidate=normalize_email(spelled), flag="email_mismatch")
             return self._spell_again(q, flag="email_mismatch")
-        if match_spelled(self._spell_target, spelled):
+        if self._spelled_name(q, spelled, t):
             return self._positive(q)
         return self._spell_again(q, flag="name_mismatch")
+
+    def _spelled_name(self, q: Question, spelled: str, t: Turn) -> bool:
+        """The part asked for, or the whole name if the caller spelled it all. Letters said one
+        by one count as they are. The name said as a word counts only if the unhinted
+        recognizer, when it heard anything, agrees: the hinted one may write the record's word."""
+        targets = {letters(self._spell_target), letters(self._record_name(q))} - {""}
+        if any(run in targets for run in letter_runs(spelled)):
+            return True
+        if letters(spelled) not in targets:
+            return False
+        other = (t.independent.get("name") or "").strip()
+        return not other or any(r in targets for r in spelled_readings(other))
 
     def _unhinted_disagrees(self, record: str, t: Turn) -> list[str]:
         """Record name parts the unhinted recognizer did not hear as close. Empty when it

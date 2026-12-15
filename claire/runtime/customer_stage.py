@@ -612,8 +612,8 @@ def _alternates(
 
 def _independent(kind: IdentityKind | None, expect: Expect, nova: str) -> dict[str, str]:
     """Nova is never given the record's words as keyterms (Flux is), so its reading of a
-    spoken name is the engine's cross-check. Spelled letters need none."""
-    if kind is IdentityKind.NAME and expect is Expect.VALUE and nova.strip():
+    name, spoken or said as a word at the spelling, is the engine's cross-check."""
+    if kind is IdentityKind.NAME and expect in (Expect.VALUE, Expect.SPELLING) and nova.strip():
         return {"name": nova.strip()}
     return {}
 

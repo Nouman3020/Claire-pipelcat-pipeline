@@ -86,11 +86,18 @@ perfect", no loops):
   the recognizers write them must pass in one turn; wrong ones never pass. Uses the live-call
   turn builder `customer_stage.identity_turn`. Add a row for every new form seen on a call.
 
+Live call on lead 1010000000227 (15 Dec, 13:22 UTC): wrong first name on purpose, then two
+spellings both failed -> decline 281 at the name. **Lead 227 is used up.** Cause: the spelling
+check compared every letter in the transcript, so natural spellings ("It's Steve, S-T-E-V-E",
+"my first name is S T E V E", "S as in Sam") never matched. Fixed: `letter_runs` /
+`spelled_readings` (letters said one by one count); the whole name spelled when one part was
+asked passes; a name said as a word at the spelling needs Nova to agree (keyterm bias).
+
 ## Next steps
 
 1. Live test (user) on `phase-6c-address`: set `.env` `TPV360_NAME_CONFIRMATION_THRESHOLD=0.90`,
    rebuild (`docker compose --profile dev up -d --build claire`), call with a NEW valid lead
-   (222, 223 and 225 are used up; check first: `uv run python scripts/capture_lead.py --client
+   (222, 223, 225 and 227 are used up; check first: `uv run python scripts/capture_lead.py --client
    161 --agent A1309 --lead <ref>`). Check: a wrong first name is asked to be spelled; the
    address passes in one answer; the email passes in one answer (and a "no" at a read-back asks
    to spell again); the full call ends with all saves, verification and one disconnected 279.

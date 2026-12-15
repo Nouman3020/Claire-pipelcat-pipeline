@@ -143,3 +143,36 @@ def test_nova_rescues_a_value_flux_misheard():
     step, engine = _answer("phone", "217 555 012", nova="217 555 0123")
     assert _passed("phone", step)
     assert "alternate_reading:15368:214978" in engine.flags
+
+
+# ------------------------------------------------------- spelling (live call 15 Dec, lead 227)
+
+
+def _spell(flux: str) -> Step:
+    """Wrong first name, then the spelling as the recognizer wrote it."""
+    step, engine = _answer("name", "Maria Sharma.")
+    assert step.expect == Expect.SPELLING
+    turn = identity_turn(
+        IdentityKind.NAME, Expect.SPELLING, {"spelled": flux}, value=None, flux=flux, nova=""
+    )
+    return engine.handle(turn)
+
+
+@pytest.mark.parametrize(
+    "flux",
+    [
+        "P R I Y A.",
+        "Priya. P, R, I, Y, A.",
+        "It's Priya, P-R-I-Y-A.",
+        "My first name is P R I Y A",
+        "P as in Peter, R, I, Y, A",
+        "P R I Y A S H A R M A",
+    ],
+)
+def test_a_right_spelling_passes_however_it_is_said(flux):
+    assert _passed("name", _spell(flux))
+
+
+@pytest.mark.parametrize("flux", ["P R I A", "M A R I A", "Priya. M A R I A"])
+def test_a_wrong_spelling_never_passes(flux):
+    assert not _passed("name", _spell(flux))

@@ -139,6 +139,38 @@ def test_name_passes_when_the_unhinted_recognizer_agrees_or_has_nothing(engine, 
     assert not any(f.startswith("name_cross_check") for f in engine.flags)
 
 
+def test_spelling_the_full_name_when_asked_for_one_part_passes(engine):
+    engine.start()
+    step = engine.handle(value(name="Maria Sharma"))
+    assert step.say == P.ASK_SPELL.format(part="first name")
+    step = engine.handle(value(spelled="P R I Y A S H A R M A"))
+    assert step.question_key == "5001:3"
+
+
+def spelled(text: str, independent: str | None = None) -> Turn:
+    extra = {"independent": {"name": independent}} if independent is not None else {}
+    return Turn(intent=Intent.VALUE, fields={"spelled": text}, quote=text, **extra)
+
+
+def test_at_the_spelling_a_word_needs_the_unhinted_recognizer_to_agree(engine):
+    """Asked to spell, the caller says the name as a word: the hinted recognizer may have
+    written the record's word. Letters said one by one need no cross-check."""
+    engine.start()
+    engine.handle(value(name="Maria Sharma"))
+    step = engine.handle(spelled("Priya", independent="Maria"))
+    assert step.say == P.ASK_SPELL_AGAIN.format(part="first name")
+    step = engine.handle(spelled("P R I Y A", independent="Maria"))
+    assert step.question_key == "5001:3"
+
+
+@pytest.mark.parametrize("independent", ["Priya", "P R I Y A", ""])
+def test_at_the_spelling_a_word_passes_when_the_unhinted_recognizer_agrees(engine, independent):
+    engine.start()
+    engine.handle(value(name="Maria Sharma"))
+    step = engine.handle(spelled("Priya", independent=independent))
+    assert step.question_key == "5001:3"
+
+
 def test_first_name_only_asks_for_full_name(engine):
     engine.start()
     step = engine.handle(value(name="Priya"))

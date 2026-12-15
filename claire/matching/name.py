@@ -93,6 +93,37 @@ def letters(text: str) -> str:
     return re.sub(r"[^a-z]", "", _fold(text))
 
 
+_AS_IN = re.compile(r"\b([a-z])\s+(?:as\s+in|for|like)\s+[a-z]+\b")
+_REPEATED = re.compile(r"\b(double|triple)\s+([a-z])\b")
+
+
+def spelled_readings(spelled: str) -> list[str]:
+    """What the caller spelled: all letters ("Sharma", "S H A R M A"), and each run of letters
+    said one by one, so "It's Steve, S-T-E-V-E" and "my first name is S T E V E" read "steve".
+    "S as in Sam" is S; "double L" is L L."""
+    return [r for r in (letters(spelled), *letter_runs(spelled)) if r]
+
+
+def letter_runs(spelled: str) -> list[str]:
+    """Each run of letters said one by one: "It's Steve, S-T-E-V-E" -> ["steve"]."""
+    text = _AS_IN.sub(r"\1", _fold(spelled).replace("'", ""))
+    text = _REPEATED.sub(
+        lambda m: " ".join(m.group(2) * (2 if m.group(1) == "double" else 3)), text
+    )
+    runs: list[str] = []
+    run: list[str] = []
+    for word in [*re.split(r"[^a-z]+", text), ""]:
+        if len(word) == 1:
+            run.append(word)
+            continue
+        if run:
+            runs.append("".join(run))
+            run = []
+    return runs
+
+
 def match_spelled(expected: str, spelled: str) -> bool:
-    """Spelled letters ("S H A R M A", "s-h-a-r-m-a") equal the record, ignoring case and gaps."""
-    return bool(letters(expected)) and letters(expected) == letters(spelled)
+    """The record's letters were spelled: all the letters heard, or one run of letters said one
+    by one, equal the record exactly (case and gaps ignored)."""
+    target = letters(expected)
+    return bool(target) and target in spelled_readings(spelled)

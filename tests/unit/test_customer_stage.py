@@ -193,3 +193,12 @@ def test_the_raw_address_reading_keeps_the_parts_only_the_model_heard() -> None:
 def test_lead_in_words_before_an_account_number_are_dropped(text: str) -> None:
     reading = primary_reading(IdentityKind.ACCOUNT_NUMBER, Expect.VALUE, {}, text)
     assert reading == {"account_number": "563206503745"}
+
+
+def test_nova_is_the_cross_check_for_a_spoken_or_spelled_name() -> None:
+    from claire.runtime.customer_stage import _independent
+
+    assert _independent(IdentityKind.NAME, Expect.VALUE, "Peter Parker") == {"name": "Peter Parker"}
+    assert _independent(IdentityKind.NAME, Expect.SPELLING, "Peter") == {"name": "Peter"}
+    assert _independent(IdentityKind.EMAIL, Expect.SPELLING, "x") == {}
+    assert _independent(IdentityKind.NAME, Expect.SPELLING, " ") == {}

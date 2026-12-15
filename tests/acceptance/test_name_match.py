@@ -84,3 +84,34 @@ def test_close_but_different_names_ask_for_spelling(record, heard, weak):
 )
 def test_the_same_name_heard_slightly_differently_still_passes(record, heard):
     assert match_name(record, heard).verdict == NameVerdict.MATCH
+
+
+# ------------------------------------- spelling as people say it (live call 15 Dec, lead 227)
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    [
+        "Steve. S, T, E, V, E.",  # the name, then its letters
+        "It's Steve, S-T-E-V-E.",
+        "My first name is S T E V E",
+        "I spell it S T E V E",
+        "S as in Sam, T, E, V as in Victor, E",
+        "S for Sam T E V for Victor E",
+    ],
+)
+def test_the_letters_spelled_one_by_one_are_what_counts(spelled):
+    assert match_spelled("Steve", spelled)
+
+
+def test_double_letters_are_spelled_out():
+    assert match_spelled("Bill", "B I double L")
+    assert match_spelled("Bill", "B, I, L, L.")
+
+
+@pytest.mark.parametrize(
+    "spelled",
+    ["S T E B E", "Steven, S T E V E N", "P E T E R", "Steve. P E T E R", "S T E V"],
+)
+def test_wrong_letters_never_match(spelled):
+    assert not match_spelled("Steve", spelled)
