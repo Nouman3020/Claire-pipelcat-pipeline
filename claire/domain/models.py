@@ -113,6 +113,9 @@ class Turn(BaseModel):
     alternates: other readings of the same answer (e.g. the second recognizer's transcript,
       normalised into the same field names). The engine uses the first reading, primary
       first, that matches the record; if none matches it continues with the primary.
+    independent: readings from a recognizer that was NOT given the record's words as hints
+      (the live recognizer is, and can write the record's name for a different one). A name
+      passes only if this reading, when present, is close to the record too.
     """
 
     intent: Intent
@@ -120,6 +123,7 @@ class Turn(BaseModel):
     fields: dict[str, str] = Field(default_factory=dict)
     quote: str = ""
     alternates: list[dict[str, str]] = Field(default_factory=list)
+    independent: dict[str, str] = Field(default_factory=dict)
 
 
 class Expect(StrEnum):

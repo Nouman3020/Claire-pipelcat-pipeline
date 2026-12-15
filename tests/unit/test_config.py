@@ -54,7 +54,8 @@ def test_defaults_match_env_example(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.tpv360_disposition_policy == {"decline": "", "customerhangup": ""}
     assert settings.google_model == "gemini-3.5-flash-lite"
     assert settings.rep_max_attempts == 3
-    assert settings.tpv360_name_confirmation_threshold == 0.85
+    assert settings.tpv360_name_confirmation_threshold == 0.90
+    assert settings.tpv360_name_cross_check_threshold == 0.80
     assert settings.tpv360_identity_max_attempts == 3
     assert settings.tpv360_identity_max_unclear == 3
     assert settings.address_required_parts == ("street", "state", "zip")

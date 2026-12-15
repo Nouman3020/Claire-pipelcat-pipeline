@@ -185,7 +185,9 @@ class Settings(BaseSettings):
     cartesia_voice_id: str = ""
 
     rep_max_attempts: int = Field(default=3, ge=1)
-    tpv360_name_confirmation_threshold: float = Field(default=0.85, ge=0, le=1)
+    tpv360_name_confirmation_threshold: float = Field(default=0.90, ge=0, le=1)
+    # The second recognizer (no keyterm hints) must hear the name at least this close.
+    tpv360_name_cross_check_threshold: float = Field(default=0.80, ge=0, le=1)
     tpv360_identity_max_attempts: int = Field(default=3, ge=1)  # read-back corrections
     tpv360_identity_max_tries: int = Field(default=3, ge=1)  # wrong answers before declining
     # Identity fields Claire may offer to update when the script marks them editable.
@@ -244,6 +246,7 @@ def engine_settings(settings: Settings | None = None) -> EngineSettings:
     selected = settings if settings is not None else get_settings()
     return EngineSettings(
         name_threshold=selected.tpv360_name_confirmation_threshold,
+        name_cross_check=selected.tpv360_name_cross_check_threshold,
         max_unclear=selected.tpv360_identity_max_unclear,
         correction_max_attempts=selected.tpv360_identity_max_attempts,
         identity_max_tries=selected.tpv360_identity_max_tries,

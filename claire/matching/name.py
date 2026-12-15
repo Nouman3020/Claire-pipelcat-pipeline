@@ -4,7 +4,8 @@ Rules (docs/FLOW.md, "Name"):
 - Compare the FIRST and LAST name of the record. Middle names, titles and word order are ignored.
 - Token similarity = 1.0 when equal; otherwise the higher of Jaro-Winkler similarity and 0.90
   when both tokens have the same Metaphone or NYSIIS code (sounds alike).
-- Every required token >= threshold (default 0.85) -> MATCH (no spelling asked).
+- Every required token >= threshold (default 0.90) -> MATCH (no spelling asked). 0.90 keeps
+  "Parker" from passing for "Barker" (0.89) and "Sharma" for "Sharon" (0.87).
 - Caller gave fewer words than required -> INCOMPLETE (ask for full name).
 - Otherwise -> SPELL, with `weak` listing the record's tokens to spell.
 """
@@ -61,7 +62,7 @@ def token_similarity(a: str, b: str) -> float:
     return score
 
 
-def match_name(expected: str, heard: str, threshold: float = 0.85) -> NameResult:
+def match_name(expected: str, heard: str, threshold: float = 0.90) -> NameResult:
     exp_original = [t for t in re.split(r"\s+", expected.strip()) if t]
     exp = tokens(expected)
     got = tokens(heard)

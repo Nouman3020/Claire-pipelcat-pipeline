@@ -101,6 +101,44 @@ def test_wrong_spelling_on_non_editable_stop_question_declines_after_three_tries
     assert "name_mismatch:5001:2" in engine.flags
 
 
+# The live recognizer is given the record's words as hints (keyterms) and can write the record's
+# name for a different one ("Peter" -> "Steve"). The second recognizer gets no hints: the name
+# passes only if it heard something close too (TPV360_NAME_CROSS_CHECK_THRESHOLD).
+
+
+def named(name: str, independent: str | None = None) -> Turn:
+    extra = {"independent": {"name": independent}} if independent is not None else {}
+    return Turn(intent=Intent.VALUE, fields={"name": name}, quote=name, **extra)
+
+
+def test_name_the_unhinted_recognizer_heard_differently_is_spelled(engine):
+    engine.start()
+    step = engine.handle(named("Priya Sharma", independent="Maria Sharma"))
+    assert step.say == P.ASK_SPELL.format(part="first name")
+    assert "name_cross_check:5001:2" in engine.flags
+    step = engine.handle(value(spelled="P R I Y A"))
+    assert step.question_key == "5001:3"
+
+
+def test_wrong_name_written_as_the_record_declines_after_three_tries(engine):
+    engine.start()
+    step = engine.handle(named("Priya Sharma", independent="Rahul Verma"))
+    assert step.say == P.ASK_SPELL.format(part="full name")
+    step = engine.handle(value(spelled="R A H U L V E R M A"))
+    assert step.say == P.ASK_SPELL_AGAIN.format(part="full name")
+    step = engine.handle(value(spelled="R A H U L V E R M A"))
+    assert step.outcome == Outcome.DECLINED
+
+
+@pytest.mark.parametrize("independent", ["Pria Sharma", "my name is Priya Sherma", "", "Priya"])
+def test_name_passes_when_the_unhinted_recognizer_agrees_or_has_nothing(engine, independent):
+    """Close readings agree; an empty or partial second reading is no evidence either way."""
+    engine.start()
+    step = engine.handle(named("Priya Sharma", independent=independent))
+    assert step.question_key == "5001:3"
+    assert not any(f.startswith("name_cross_check") for f in engine.flags)
+
+
 def test_first_name_only_asks_for_full_name(engine):
     engine.start()
     step = engine.handle(value(name="Priya"))

@@ -58,14 +58,27 @@ Branch `phase-6c-address` (from `phase-6b-customer-ux`), "address should be more
   catch the {parts}..." (ZIP: "...digit by digit"). The first ask is free; each repeat ask for
   the same missing parts is one of the 3 tries (no endless loop), flag `address_incomplete`.
 
+Live call on lead 225 (15 Dec, this branch): the user said "Peter Parker" and the name passed.
+Cause: Flux has the record's name, street, city and email as keyterms and wrote "Steve Parker".
+User decision: keep the keyterms, make the name check stricter. Done:
+- `TPV360_NAME_CONFIRMATION_THRESHOLD` default 0.90 (was 0.85): Barker/Parker, Parks/Parker,
+  Sharon/Sharma now ask for spelling; Steven/Steve, Sara/Sarah, Jon/John still pass.
+- Cross-check: Nova (no keyterms) must hear each name part >= 0.80
+  (`TPV360_NAME_CROSS_CHECK_THRESHOLD`), else Claire asks to spell those parts
+  (`Turn.independent`, flag `name_cross_check`, counts as a try).
+- Address: street, state and ZIP stay mandatory; state and ZIP are never keyterms, so a wrong
+  address still fails on them. Email and street are still keyterm-hinted (open question).
+- The user's `.env` had `TPV360_NAME_CONFIRMATION_THRESHOLD=0.85`: set it to 0.90.
+
 ## Next steps
 
-1. Live test (user) on `phase-6c-address`: rebuild (`docker compose --profile dev up -d --build
+1. Live test (user) on `phase-6c-address` (after setting `.env` name threshold to 0.90): say a wrong
+   first name and check Claire asks to spell it. Rebuild (`docker compose --profile dev up -d --build
    claire`), call, rep stage 161 / A1309 / a fresh valid lead, then the customer part. Check the
    address passes in one answer (ZIP said digit by digit), and the full call ends with all saves,
    verification and one disconnected 279. Leads 222 and 223 return "Invalid Lead"; check a lead
    first: `uv run python scripts/capture_lead.py --client 161 --agent A1309 --lead <ref>`.
-   Lead 225 may also be used up after the 15 Dec hang-up; check it.
+   Lead 225 was still valid after both 15 Dec calls (nothing was finalized).
 2. When a full call verifies, PR `phase-6c-address` -> `main` and merge. Then Phase 9 (AWS
    Ubuntu deploy).
 3. Minor: customer turns log `stt_to_decision_ms=0` (mark_user_stopped not wired for them).

@@ -54,3 +54,33 @@ def test_spelled_letters_mismatch():
 @pytest.mark.parametrize("record,heard", [("Priya", "Priyanka"), ("Jon", "Jonathan")])
 def test_a_longer_name_that_only_extends_the_record_is_not_a_match(record, heard):
     assert match_name(f"{record} Sharma", f"{heard} Sharma").verdict == NameVerdict.SPELL
+
+
+# ------------------------------------------------ stricter by default (user, 15 Dec)
+
+
+@pytest.mark.parametrize(
+    "record,heard,weak",
+    [
+        ("Steve Parker", "Steve Barker", ["Parker"]),  # 0.889: close, but a different name
+        ("Steve Parker", "Steve Parks", ["Parker"]),
+        ("Priya Sharma", "Priya Sharon", ["Sharma"]),
+        ("Steve Parker", "Peter Parker", ["Steve"]),
+    ],
+)
+def test_close_but_different_names_ask_for_spelling(record, heard, weak):
+    res = match_name(record, heard)
+    assert res.verdict == NameVerdict.SPELL
+    assert res.weak == weak
+
+
+@pytest.mark.parametrize(
+    "record,heard",
+    [
+        ("Steve Parker", "Steven Parker"),
+        ("Sarah Jones", "Sara Jones"),
+        ("Steve Parker", "Steve Parkar"),
+    ],
+)
+def test_the_same_name_heard_slightly_differently_still_passes(record, heard):
+    assert match_name(record, heard).verdict == NameVerdict.MATCH

@@ -75,6 +75,31 @@ async def test_name_right_on_the_third_try_continues() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_name_the_hinted_recognizer_wrote_as_the_record_is_spelled() -> None:
+    """Live call 15 Dec: "Peter Parker" was written as the record's name by the recognizer
+    that has the record's words as hints. Nova (no hints) heard a different first name."""
+    async with CustomerCall() as call:
+        await _to_name(call)
+        said = await call.turn(
+            "Priya Sharma", plan=identity(name="Priya Sharma"), nova="Maria Sharma"
+        )
+        assert P.ASK_SPELL.format(part="first name") in said
+        assert "full address" not in said
+        said = await call.turn("P R I Y A", plan=identity(spelled="P R I Y A"))
+        assert "full address" in said
+
+
+@pytest.mark.asyncio
+async def test_a_name_both_recognizers_heard_passes_at_once() -> None:
+    async with CustomerCall() as call:
+        await _to_name(call)
+        said = await call.turn(
+            "Priya Sharma", plan=identity(name="Priya Sharma"), nova="Pria Sharma"
+        )
+        assert "full address" in said
+
+
+@pytest.mark.asyncio
 async def test_partial_address_asks_only_for_the_missing_parts() -> None:
     async with CustomerCall() as call:
         await _to_address(call)

@@ -52,7 +52,8 @@ from claire.speech import alnum, for_speech, say_digits, spell_out
 
 
 class EngineSettings(BaseModel):
-    name_threshold: float = 0.85  # TPV360_NAME_CONFIRMATION_THRESHOLD
+    name_threshold: float = 0.90  # TPV360_NAME_CONFIRMATION_THRESHOLD
+    name_cross_check: float = 0.80  # TPV360_NAME_CROSS_CHECK_THRESHOLD (unhinted recognizer)
     max_unclear: int = 3  # TPV360_IDENTITY_MAX_UNCLEAR
     correction_max_attempts: int = 3  # TPV360_IDENTITY_MAX_ATTEMPTS
     identity_max_tries: int = 3  # TPV360_IDENTITY_MAX_TRIES: wrong answers before the negative path
@@ -308,7 +309,11 @@ class CustomerEngine:
             record = self._record_name(q)
             res = match_name(record, heard, self.s.name_threshold)
             if res.verdict == NameVerdict.MATCH:
-                return self._positive(q)
+                disagree = self._unhinted_disagrees(record, t)
+                if not disagree:
+                    return self._positive(q)
+                self._flag(f"name_cross_check:{q.key}")
+                res = res.model_copy(update={"verdict": NameVerdict.SPELL, "weak": disagree})
             if res.verdict == NameVerdict.INCOMPLETE:
                 return self._ask(P.ASK_FULL_NAME)  # not wrong, only partial: not a try
             self._mismatches += 1
@@ -362,6 +367,15 @@ class CustomerEngine:
         if match_spelled(self._spell_target, spelled):
             return self._positive(q)
         return self._spell_again(q, flag="name_mismatch")
+
+    def _unhinted_disagrees(self, record: str, t: Turn) -> list[str]:
+        """Record name parts the unhinted recognizer did not hear as close. Empty when it
+        agrees, or when it heard nothing or only part of the name (no evidence)."""
+        other = (t.independent.get("name") or "").strip()
+        if not other:
+            return []
+        res = match_name(record, other, self.s.name_cross_check)
+        return res.weak if res.verdict == NameVerdict.SPELL else []
 
     def _spell_again(self, q: Question, flag: str) -> Step:
         """A wrong spelling is one more try. After the last one, the negative path."""

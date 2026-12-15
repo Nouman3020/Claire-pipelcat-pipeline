@@ -258,7 +258,14 @@ async def submit_identity(args: FlowArgs, fm: FlowManager) -> NodeResult:
     fields = primary_reading(kind, _engine(fm).expect, fields, flux)
     alternates = _alternates(kind, _engine(fm).expect, fields, flux, nova)
     quote = flux or _text(args.get("quote"))
-    turn = Turn(intent=Intent.VALUE, value=value, fields=fields, quote=quote, alternates=alternates)
+    turn = Turn(
+        intent=Intent.VALUE,
+        value=value,
+        fields=fields,
+        quote=quote,
+        alternates=alternates,
+        independent=_independent(kind, _engine(fm).expect, nova),
+    )
     return await _apply(fm, turn)
 
 
@@ -585,6 +592,14 @@ def _alternates(
         if reading and reading != primary and reading not in readings:
             readings.append(reading)
     return readings
+
+
+def _independent(kind: IdentityKind | None, expect: Expect, nova: str) -> dict[str, str]:
+    """Nova is never given the record's words as keyterms (Flux is), so its reading of a
+    spoken name is the engine's cross-check. Spelled letters need none."""
+    if kind is IdentityKind.NAME and expect is Expect.VALUE and nova.strip():
+        return {"name": nova.strip()}
+    return {}
 
 
 def _digit_reading(kind: IdentityKind | None, text: str) -> dict[str, str]:
