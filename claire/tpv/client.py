@@ -6,6 +6,7 @@ TPVUncertain. Exception text and logs never include response bodies or receipt k
 
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Any
 
@@ -20,6 +21,12 @@ from claire.tpv.receipts import ReceiptStore
 _AGENT_API = "/api/ai-agent"
 _EVENT_TYPES = frozenset({"created", "disconnected"})
 _DROPPED = frozenset({"yes", "no"})
+
+
+def edit_receipt_key(request: EditTagRequest) -> str:
+    """One key per meta. The value is hashed so it never appears in Redis."""
+    digest = hashlib.sha256(request.value.encode("utf-8")).hexdigest()[:12]
+    return f"edit:{request.lead_id}:{request.field_id}:{request.meta_key}:{digest}"
 
 
 class TPV360Client:
@@ -105,21 +112,14 @@ class TPV360Client:
         )
         return result
 
-    async def _edit_tag(
-        self,
-        call_sid: str,
-        request: EditTagRequest,
-        *,
-        question_id: int,
-        attempt: int,
-    ) -> None:
+    async def _edit_tag(self, call_sid: str, request: EditTagRequest) -> None:
         body = {
             "leadId": request.lead_id,
             "fieldId": request.field_id,
             "metaKey": request.meta_key,
             "value": request.value,
         }
-        key = f"edit:{request.lead_id}:{question_id}:{attempt}"
+        key = edit_receipt_key(request)
         await self._mutate(call_sid, key, Op.EDIT_TAG, f"{_AGENT_API}/edit-tag", body)
 
     async def _save_answer(self, call_sid: str, answer: SaveAnswer) -> None:
@@ -301,10 +301,8 @@ class CallTPV:
     ) -> dict[str, Any]:
         return await self._client._validate_lead(self.call_sid, client_id, agent_id, lead_reference)
 
-    async def edit_tag(self, request: EditTagRequest, *, question_id: int, attempt: int) -> None:
-        await self._client._edit_tag(
-            self.call_sid, request, question_id=question_id, attempt=attempt
-        )
+    async def edit_tag(self, request: EditTagRequest) -> None:
+        await self._client._edit_tag(self.call_sid, request)
 
     async def save_answer(self, answer: SaveAnswer) -> None:
         await self._client._save_answer(self.call_sid, answer)

@@ -42,6 +42,7 @@ from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -63,7 +64,6 @@ from claire.runtime.id_fast import should_take_fast_path
 from claire.runtime.node_ref import current_node
 from claire.runtime.nova_id import (
     CALLER_SAMPLE_RATE,
-    KIND_FOR_NODE,
     DeepgramNovaTransport,
     NovaFinalizeGate,
     NovaIdSession,
@@ -93,24 +93,35 @@ class SpeechWatch:
         self._reply_started = False
         self._reply_done = asyncio.Event()
         self._caller_spoke = False
+        self._bot_speaking = False
+        self._overlapped = False
         self._bot_started = asyncio.Event()
 
     def attach(self, worker: PipelineWorker) -> None:
         worker.add_reached_upstream_filter((BotStartedSpeakingFrame, BotStoppedSpeakingFrame))
-        worker.add_reached_downstream_filter((UserStoppedSpeakingFrame,))
+        worker.add_reached_downstream_filter(
+            (UserStoppedSpeakingFrame, ProposedUserStartedSpeakingFrame)
+        )
 
         @worker.event_handler("on_frame_reached_upstream")
         async def on_upstream(_worker: object, frame: Frame) -> None:
             if isinstance(frame, BotStartedSpeakingFrame):
+                self._bot_speaking = True
                 self.mark_started()
-            elif isinstance(frame, BotStoppedSpeakingFrame) and self._reply_started:
-                self._reply_done.set()
-                self._reply_started = False
+            elif isinstance(frame, BotStoppedSpeakingFrame):
+                self._bot_speaking = False
+                if self._reply_started:
+                    self._reply_done.set()
+                    self._reply_started = False
 
         @worker.event_handler("on_frame_reached_downstream")
         async def on_downstream(_worker: object, frame: Frame) -> None:
-            if isinstance(frame, UserStoppedSpeakingFrame):
+            if isinstance(frame, ProposedUserStartedSpeakingFrame) and self._bot_speaking:
+                self._overlapped = True
+            elif isinstance(frame, UserStoppedSpeakingFrame):
                 self._caller_spoke = True
+                if self._bot_speaking:
+                    self._overlapped = True
 
     def arm_reply(self) -> None:
         self._reply_started = False
@@ -137,6 +148,12 @@ class SpeechWatch:
         spoke = self._caller_spoke
         self._caller_spoke = False
         return spoke
+
+    def take_overlap(self) -> bool:
+        """True once if the caller talked while a protected line was playing."""
+        overlapped = self._overlapped
+        self._overlapped = False
+        return overlapped
 
 
 def idle_prompt_allowed(state: dict[str, object]) -> bool:
@@ -275,7 +292,7 @@ class IdFastPath(FrameProcessor):
             and frame.finalized
         ):
             flow = self._flow()
-            kind = _id_kind(flow)
+            kind = _turn_kind(flow, frame.text or "")
             if flow is not None and kind:
                 _claim_turn(flow, kind, frame.text or "")
         await self.push_frame(frame, direction)
@@ -316,7 +333,7 @@ class FastPathGate(FrameProcessor):
 def _claim_turn(flow: FlowManager, kind: str, text: str) -> None:
     flow.state["last_transcript"] = text
     mark_decision(flow)
-    fast = should_take_fast_path(text)
+    fast = kind == "yesno" or should_take_fast_path(text)
     if fast_busy(flow):
         # Keep the running task. This speech is the next turn.
         # A lead hold still joins when that next turn is submitted.
@@ -335,10 +352,18 @@ def _claim_turn(flow: FlowManager, kind: str, text: str) -> None:
     flow.state["llm_skipped"] = False
 
 
-def _id_kind(flow: FlowManager | None) -> str:
+def _turn_kind(flow: FlowManager | None, text: str) -> str:
     if flow is None:
         return ""
-    return KIND_FOR_NODE.get(current_node(flow), "")
+    from claire.runtime.nova_id import KIND_FOR_NODE
+
+    node = current_node(flow)
+    rep = KIND_FOR_NODE.get(node, "")
+    if rep:
+        return rep
+    from claire.runtime.customer_stage import fast_kind
+
+    return fast_kind(node, text)
 
 
 _CAPTURE_SPEECH = frozenset({"opening", "client_id", "agent_id", "lead_reference", "handover"})
@@ -350,16 +375,18 @@ class CaptureSpeechGate(FrameProcessor):
 
     Checked `pipecat/services/tts_service.py`: TTS skips `LLMTextFrame` and the
     full-response start/end frames when `skip_tts` is true. `TTSSpeakFrame` is
-    independent, so a code line still plays. Tool frames are queued after the
-    start frame (`pipecat/services/llm_service.py` `broadcast_frame`), so a
-    counter taken at start is not wiped by a tool that already ran.
+    independent, so a code line still plays. `FunctionCallsStartedFrame` is a
+    system frame (`pipecat/services/llm_service.py` `broadcast_frame`) and can
+    overtake the queued start frame, so tools are counted from one end to the next.
     """
 
     def __init__(self, flow_getter: Callable[[], FlowManager | None]) -> None:
         super().__init__()
         self._flow_getter = flow_getter
-        self._tools = 0
-        self._tools_at_start = 0
+        # Tool calls seen since the last response ended. FunctionCallsStartedFrame is a
+        # system frame and can overtake the queued LLMFullResponseStartFrame, so the
+        # count is not reset at Start.
+        self._tools_since_end = 0
         self._open = False
         self._recover_tasks: set[asyncio.Task[None]] = set()
 
@@ -374,21 +401,28 @@ class CaptureSpeechGate(FrameProcessor):
         node = self._node()
         if isinstance(frame, LLMFullResponseStartFrame):
             self._open = True
-            self._tools_at_start = self._tools
         elif isinstance(frame, FunctionCallsStartedFrame):
-            self._tools += len(frame.function_calls)
+            self._tools_since_end += len(frame.function_calls)
         elif isinstance(frame, LLMFullResponseEndFrame) and self._open:
             self._open = False
-            if self._tools == self._tools_at_start and node in _CAPTURE_RECOVER:
+            silent = self._tools_since_end == 0
+            self._tools_since_end = 0
+            if silent and (node in _CAPTURE_RECOVER or node.startswith("customer_")):
                 flow = self._flow_getter()
                 if flow is not None:
-                    from claire.runtime.rep_stage import recover_capture_silence
+                    if node in _CAPTURE_RECOVER:
+                        from claire.runtime.rep_stage import recover_capture_silence
 
+                        recover = recover_capture_silence(flow, node)
+                    else:
+                        from claire.runtime.customer_stage import recover_customer_silence
+
+                        recover = recover_customer_silence(flow)
                     # Not awaited here: a transition waits for a frame this task must still process.
-                    task = asyncio.create_task(recover_capture_silence(flow, node))
+                    task = asyncio.create_task(recover)
                     self._recover_tasks.add(task)
                     task.add_done_callback(self._recover_tasks.discard)
-        if node in _CAPTURE_SPEECH and isinstance(
+        if (node in _CAPTURE_SPEECH or node.startswith("customer_")) and isinstance(
             frame, (LLMTextFrame, LLMFullResponseStartFrame, LLMFullResponseEndFrame)
         ):
             frame.skip_tts = True
@@ -465,6 +499,33 @@ def aggregator_params(
         user_mute_strategies=[mute, calls],
         user_idle_timeout=idle_seconds,
     )
+
+
+def attach_turn_events(
+    user_agg: LLMUserAggregator,
+    flow: FlowManager,
+    worker: PipelineWorker,
+    call_sid: str,
+) -> None:
+    """Idle re-prompt and the stored transcript. Tests attach the same handlers."""
+
+    @user_agg.event_handler("on_user_turn_idle")
+    async def on_idle(_aggregator: object) -> None:
+        if not idle_prompt_allowed(flow.state):
+            return
+        await worker.queue_frames([TTSSpeakFrame(text=IDLE_PROMPT)])
+
+    @user_agg.event_handler("on_user_turn_stopped")
+    async def on_turn_stopped(_aggregator: object, _strategy: object, message: object) -> None:
+        content = getattr(message, "content", None)
+        # An empty timeout must not wipe the transcript the fast path already stored.
+        if isinstance(content, str) and content:
+            flow.state["last_transcript"] = content
+        log_voice(
+            call_sid,
+            "user_turn_completed",
+            chars=len(content) if isinstance(content, str) else 0,
+        )
 
 
 def build_runtime(
@@ -583,23 +644,7 @@ def build_runtime(
         nova=nova,
     )
 
-    @user_agg.event_handler("on_user_turn_idle")
-    async def on_idle(_aggregator: object) -> None:
-        if not idle_prompt_allowed(flow.state):
-            return
-        await worker.queue_frames([TTSSpeakFrame(text=IDLE_PROMPT)])
-
-    @user_agg.event_handler("on_user_turn_stopped")
-    async def on_turn_stopped(_aggregator: object, _strategy: object, message: object) -> None:
-        content = getattr(message, "content", None)
-        # An empty timeout must not wipe the transcript the fast path already stored.
-        if isinstance(content, str) and content:
-            flow.state["last_transcript"] = content
-        log_voice(
-            call_sid,
-            "user_turn_completed",
-            chars=len(content) if isinstance(content, str) else 0,
-        )
+    attach_turn_events(user_agg, flow, worker, call_sid)
 
     @user_agg.event_handler("on_user_mute_started")
     async def on_mute_started(_aggregator: object) -> None:

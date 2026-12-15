@@ -63,7 +63,6 @@ ASK_LEAD = "And the Lead Reference number?"
 ACKS = ("Got it.", "Perfect, thanks.", "Great.", "Thank you.")
 HANDOVER_LINE = "Perfect, that's all set. Please hand the phone to the customer. I'll wait."
 HANDOVER_STILL = "I'm still here whenever the customer is ready."
-CUSTOMER_NEXT = "Thank you. The customer verification will be connected in the next update."
 HOLD_LINE = "Sure, take your time."
 HOLD_STILL = "I'm still here whenever you're ready."
 HOLD_SILENCE_SECONDS = 60.0
@@ -276,14 +275,14 @@ async def recover_capture_silence(fm: FlowManager, node: str) -> None:
 
 
 async def customer_ready(args: FlowArgs, fm: FlowManager) -> NodeResult:
-    """Customer is on the line. Phase 6 replaces this placeholder close."""
+    """Customer is on the line. The engine speaks the script from here."""
     del args
     fm.state["customer_ready"] = True
     await cancel_handover(fm)
     await cancel_hold(fm)
-    intro = _settings(fm).tpv360_customer_introduction.strip()
-    text = f"{intro} {CUSTOMER_NEXT}" if intro else CUSTOMER_NEXT
-    return await _end(fm, text, flag="customer_ready")
+    from claire.runtime.customer_stage import begin_customer
+
+    return await begin_customer(fm)
 
 
 async def clarify(args: FlowArgs, fm: FlowManager) -> NodeResult:

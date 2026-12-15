@@ -37,20 +37,25 @@ def arm_silence_watchdog(flow: Any) -> None:
     flow.state["silence_watchdog"] = task
 
 
-async def cancel_call_tasks(flow: Any) -> None:
-    """Call end cancels the fast-path task and the watchdog. A new turn does not."""
+async def cancel_call_tasks(flow: Any, *, keep: asyncio.Task[Any] | None = None) -> None:
+    """Call end cancels the fast-path task and the watchdog. A new turn does not.
+
+    The task that is ending the call (`keep`, or the current task) is never cancelled:
+    it still has to speak the goodbye and move to the end node.
+    """
     flow.state["call_closing"] = True
+    spared = {asyncio.current_task(), keep}
     watch = flow.state.get("silence_watchdog")
-    if isinstance(watch, asyncio.Task) and not watch.done():
+    if isinstance(watch, asyncio.Task) and not watch.done() and watch not in spared:
         watch.cancel()
-    tasks = list(flow.state.get("fast_tasks") or [])
+    tasks = [task for task in list(flow.state.get("fast_tasks") or []) if task not in spared]
     for task in tasks:
         if not task.done():
             task.cancel()
     for task in tasks:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
-    if isinstance(watch, asyncio.Task):
+    if isinstance(watch, asyncio.Task) and watch not in spared:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await watch
 
@@ -81,6 +86,18 @@ async def _submit_fast(flow: Any, kind: str) -> None:
         submit_lead_reference,
     )
 
+    if kind == "yesno":
+        from claire.runtime.customer_stage import customer_handler_failed, submit_fast_yes_no
+
+        try:
+            result = await submit_fast_yes_no(flow)
+        except Exception as exc:
+            _log(flow, "fast path failed: {}", type(exc).__name__)
+            result = await customer_handler_failed(flow, exc)
+        from claire.runtime.customer_stage import surface_customer
+
+        await surface_customer(flow, result)
+        return
     handler = {
         "client": submit_client_id,
         "agent": submit_agent_id,
@@ -103,7 +120,24 @@ async def _start_deferred(flow: Any) -> None:
     from claire.runtime.id_fast import contains_hold_phrase, should_take_fast_path
     from claire.runtime.nova_id import KIND_FOR_NODE
 
-    kind = KIND_FOR_NODE.get(current_node(flow), "")
+    node = current_node(flow)
+    kind = KIND_FOR_NODE.get(node, "")
+    if node.startswith("customer_"):
+        from claire.runtime.customer_stage import fast_kind
+
+        customer_kind = fast_kind(node, text)
+        if customer_kind and not fast_busy(flow):
+            spawn_fast(flow, customer_kind)
+            return
+        if contains_hold_phrase(text):
+            from claire.runtime.customer_stage import hold_on as customer_hold
+
+            await customer_hold({}, flow)
+            return
+        from claire.runtime.customer_stage import clarify as customer_clarify
+
+        await customer_clarify({}, flow)
+        return
     if (
         kind
         and should_take_fast_path(text)
