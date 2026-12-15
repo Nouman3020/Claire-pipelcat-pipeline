@@ -384,16 +384,30 @@ class CustomerEngine:
         if check.status == AddressStatus.MATCH:
             return self._positive(q)
         if check.status == AddressStatus.NEED_MORE:
-            words = [P.PART_WORDS[p] for p in check.missing]
-            return self._ask(P.ADDRESS_ASK_MISSING.format(parts=P.list_words(words)))
+            return self._ask_missing(q, check.missing)
         self._mismatches += 1
         if self._mismatches >= self.s.identity_max_tries:
             cand = self._address_candidate(q, self._heard_all.heard)
             return self._negative(q, candidate=cand, flag="address_mismatch")
         self._slots.clear(check.mismatched)
+        self._last_missing = None
         words = P.list_words([P.PART_WORDS[p] for p in check.mismatched])
         again = P.ADDRESS_REPEAT if self._mismatches == 1 else P.ADDRESS_REPEAT_SLOW
         return self._ask(again.format(parts=words))
+
+    def _ask_missing(self, q: Question, missing: list[str]) -> Step:
+        """Ask for the required parts not heard yet. The first ask for a set of parts is free;
+        asking again for the same parts is one of the tries, so it cannot loop for ever."""
+        words = P.list_words([P.PART_WORDS[p] for p in missing])
+        if missing != self._last_missing:
+            self._last_missing = list(missing)
+            return self._ask(P.ADDRESS_ASK_MISSING.format(parts=words))
+        self._mismatches += 1
+        if self._mismatches >= self.s.identity_max_tries:
+            return self._negative(q, flag="address_incomplete")
+        if missing == ["zip"]:
+            return self._ask(P.ADDRESS_ZIP_AGAIN)
+        return self._ask(P.ADDRESS_ASK_MISSING_AGAIN.format(parts=words))
 
     def _on_offer(self, q: Question, t: Turn) -> Step:
         if t.intent == Intent.YES:
@@ -528,6 +542,7 @@ class CustomerEngine:
         self._asides = 0
         self._slots = AddressSlots()
         self._heard_all = AddressSlots()
+        self._last_missing: list[str] | None = None
         self._asked_text = ""
         self._last_say = ""
 

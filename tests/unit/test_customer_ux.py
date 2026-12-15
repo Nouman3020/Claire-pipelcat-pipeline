@@ -87,6 +87,35 @@ async def test_partial_address_asks_only_for_the_missing_parts() -> None:
 
 
 @pytest.mark.asyncio
+async def test_address_with_a_spoken_zip_and_a_lead_in_passes_in_one_turn() -> None:
+    """Live call 2026-12-15: a ZIP said as words with a full stop was lost and asked again.
+    The model drops digits, so the ZIP must come from the transcript however it is said."""
+    async with CustomerCall() as call:
+        await _to_address(call)
+        said = await call.turn(
+            "It's 123 Main Street, Springfield, Illinois, six two seven, oh one.",
+            plan=identity(street="It's 123 Main Street", city="Springfield", state="Illinois"),
+        )
+        assert "telephone number" in said
+        assert P.ADDRESS_ASK_MISSING.format(parts="ZIP code") not in said
+
+
+@pytest.mark.asyncio
+async def test_a_zip_code_not_heard_is_asked_again_digit_by_digit() -> None:
+    async with CustomerCall() as call:
+        await _to_address(call)
+        said = await call.turn(
+            "123 Main Street, Illinois",
+            plan=identity(street="123 Main Street", state="Illinois"),
+        )
+        assert P.ADDRESS_ASK_MISSING.format(parts="ZIP code") in said
+        said = await call.turn("it's in Illinois", plan=identity(state="Illinois"))
+        assert P.ADDRESS_ZIP_AGAIN in said
+        said = await call.turn("six two seven zero one.", plan=identity())
+        assert "telephone number" in said
+
+
+@pytest.mark.asyncio
 async def test_wrong_address_three_times_declines_without_offering_an_update() -> None:
     async with CustomerCall() as call:
         await _to_address(call)

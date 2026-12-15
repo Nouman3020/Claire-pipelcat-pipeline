@@ -356,6 +356,43 @@ def test_missing_address_parts_are_not_wrong_tries(engine):
     assert step.question_key == "5001:4"
 
 
+def test_a_missing_street_is_asked_for_again_in_plain_words(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    step = engine.handle(value(state="IL", zip="62701"))
+    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address")
+    step = engine.handle(value(state="Illinois"))  # still no street
+    assert step.say == P.ADDRESS_ASK_MISSING_AGAIN.format(parts="street address")
+    step = engine.handle(value(street="123 Main Street"))
+    assert step.question_key == "5001:4"
+
+
+def test_a_zip_code_that_never_comes_through_is_asked_digit_by_digit_then_declines(engine):
+    """The first ask is free; every ask after it for the same missing part is one of the
+    three tries, so the address cannot loop for ever."""
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    step = engine.handle(value(street="123 Main Street", state="IL"))
+    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="ZIP code")
+    step = engine.handle(value(state="IL"))  # try 1
+    assert step.say == P.ADDRESS_ZIP_AGAIN
+    step = engine.handle(value(state="IL"))  # try 2
+    assert step.say == P.ADDRESS_ZIP_AGAIN and not step.done
+    step = engine.handle(value(state="IL"))  # try 3
+    assert step.outcome == Outcome.DECLINED
+    assert "address_incomplete:5001:3" in engine.flags
+
+
+def test_a_zip_code_heard_on_the_re_ask_passes(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    engine.handle(value(street="123 Main Street", state="IL"))
+    step = engine.handle(value(state="IL"))
+    assert step.say == P.ADDRESS_ZIP_AGAIN
+    step = engine.handle(value(zip="62701"))
+    assert step.question_key == "5001:4"
+
+
 def test_policy_can_refuse_address_updates_even_when_the_script_allows_them(raw_lead):
     from claire.domain.models import IdentityKind
 

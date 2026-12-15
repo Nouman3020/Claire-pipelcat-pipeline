@@ -10,7 +10,10 @@ Rules (docs/FLOW.md, "Address"):
 - Optional parts (unit, city, county) are compared only if given; a mismatch there is flagged but
   never blocks a pass.
 - street: house numbers equal; street names equal after normalising suffixes and directions
-  ("St" = "Street", "N" = "North"), or Jaro-Winkler >= 0.88.
+  ("St" = "Street", "N" = "North"), or Jaro-Winkler >= 0.88. Lead-in words ("it's", "my
+  address is", "the") are ignored. A record street with no house number (a named place) also
+  matches when its name is said inside a longer answer ("the Maryland Renaissance Festival
+  grounds"), word for word or within the same Jaro-Winkler threshold.
 - state: two-letter code or full name; zip: first 5 digits.
 """
 
@@ -143,6 +146,28 @@ CODES = set(STATES.values())
 PARTS = ("street", "unit", "city", "county", "state", "zip")
 DEFAULT_REQUIRED = ("street", "state", "zip")
 STREET_THRESHOLD = 0.88
+# Said before the street: "it's 123 Main Street", "my address is ...". Compared as words.
+LEAD_INS = (
+    ("my", "address", "is"),
+    ("the", "address", "is"),
+    ("address", "is"),
+    ("i", "live", "at"),
+    ("we", "re", "at"),
+    ("it", "is"),
+    ("it", "s"),
+    ("that", "s"),
+    ("this", "is"),
+    ("its",),
+    ("um",),
+    ("uh",),
+    ("so",),
+    ("yeah",),
+    ("yes",),
+    ("okay",),
+    ("ok",),
+    ("at",),
+    ("the",),
+)
 
 
 class Address(BaseModel):
@@ -210,7 +235,7 @@ def split_street(value: str | None) -> tuple[str | None, str | None]:
     """'123 N. Main Street' -> ('123', 'n main st')."""
     if not value:
         return None, None
-    words = _words(value)
+    words = _strip_lead_ins(_words(value))
     digits = []
     while words and (re.fullmatch(r"\d+[a-z]?", words[0]) or words[0] in _DIGIT_WORDS):
         digits.append(_DIGIT_WORDS.get(words[0], words[0]))
@@ -223,6 +248,18 @@ def split_street(value: str | None) -> tuple[str | None, str | None]:
         w = SUFFIXES.get(w, w)
         out.append(w)
     return number, " ".join(out) or None
+
+
+def _strip_lead_ins(words: list[str]) -> list[str]:
+    stripped = True
+    while stripped:
+        stripped = False
+        for lead in LEAD_INS:
+            if len(words) > len(lead) and tuple(words[: len(lead)]) == lead:
+                words = words[len(lead) :]
+                stripped = True
+                break
+    return words
 
 
 def _simple(value: str | None) -> str | None:
@@ -268,7 +305,9 @@ def _part_equal(part: str, record: Address, heard: Address) -> bool:
             return False
         if not rs or not hs:
             return False
-        return rs == hs or jellyfish.jaro_winkler_similarity(rs, hs) >= STREET_THRESHOLD
+        if rs == hs or jellyfish.jaro_winkler_similarity(rs, hs) >= STREET_THRESHOLD:
+            return True
+        return not rn and _named_place_within(rs, hs)
     if part == "state":
         return norm_state(record.state) == norm_state(heard.state)
     if part == "zip":
@@ -277,6 +316,22 @@ def _part_equal(part: str, record: Address, heard: Address) -> bool:
         return re.sub(r"\D", "", record.unit or "") == re.sub(r"\D", "", heard.unit or "")
     a, b = _simple(getattr(record, part)), _simple(getattr(heard, part))
     return a == b or (bool(a and b) and jellyfish.jaro_winkler_similarity(a, b) >= STREET_THRESHOLD)
+
+
+def _named_place_within(record: str, heard: str) -> bool:
+    """A place name of two or more words, said inside a longer answer: compare it with each
+    run of the same number of words in what was heard."""
+    name, said = record.split(), heard.split()
+    if len(name) < 2:
+        return False
+    for i in range(len(said) - len(name) + 1):
+        window = " ".join(said[i : i + len(name)])
+        if (
+            window == record
+            or jellyfish.jaro_winkler_similarity(record, window) >= STREET_THRESHOLD
+        ):
+            return True
+    return False
 
 
 def _street_complete(heard: Address, record: Address) -> bool:

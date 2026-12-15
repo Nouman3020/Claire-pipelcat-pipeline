@@ -251,7 +251,8 @@ async def test_hold_timeout_says_goodbye_and_closes_once(monkeypatch: pytest.Mon
     async with CustomerCall(customer_settings(idle_seconds=0.05)) as call:
         await call.turn("Hi, I'm the customer.", plan=READY)
         said = await call.turn("hold on a second", plan=("hold_on", {}))
-        assert said.endswith(P.TAKE_YOUR_TIME)
+        # The 0.05 s idle prompt may land in the same captured turn, after this line.
+        assert said.startswith(P.TAKE_YOUR_TIME)
         await call.wait(lambda: call.ended, limit=3)
         assert GENERIC_GOODBYE in call.sink.spoken[-1]
         assert call.tpv.of("save") == []
