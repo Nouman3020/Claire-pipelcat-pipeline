@@ -248,25 +248,41 @@ async def submit_identity(args: FlowArgs, fm: FlowManager) -> NodeResult:
     if repeated is not None:
         return repeated
     fields = {key: _text(args.get(key)) for key in _IDENTITY_FIELDS}
-    fields = {key: value for key, value in fields.items() if value}
-    value = _text(args.get("value")) or None
-    flux = _transcript(fm)
-    nova = _nova_text(fm)
-    kind = _kind(fm)
+    turn = identity_turn(
+        _kind(fm),
+        _engine(fm).expect,
+        {key: value for key, value in fields.items() if value},
+        value=_text(args.get("value")) or None,
+        flux=_transcript(fm),
+        nova=_nova_text(fm),
+        quote=_text(args.get("quote")),
+    )
+    return await _apply(fm, turn)
+
+
+def identity_turn(
+    kind: IdentityKind | None,
+    expect: Expect,
+    fields: dict[str, str],
+    *,
+    value: str | None,
+    flux: str,
+    nova: str,
+    quote: str = "",
+) -> Turn:
+    """The engine's view of one identity answer: the model's structure with digits from the
+    transcript, the other readings (Flux raw, Nova), and Nova's unhinted name reading."""
     if kind in _DIGIT_KINDS:
         value = None  # the model never supplies digits
-    fields = primary_reading(kind, _engine(fm).expect, fields, flux)
-    alternates = _alternates(kind, _engine(fm).expect, fields, flux, nova)
-    quote = flux or _text(args.get("quote"))
-    turn = Turn(
+    fields = primary_reading(kind, expect, fields, flux)
+    return Turn(
         intent=Intent.VALUE,
         value=value,
         fields=fields,
-        quote=quote,
-        alternates=alternates,
-        independent=_independent(kind, _engine(fm).expect, nova),
+        quote=flux or quote,
+        alternates=_alternates(kind, expect, fields, flux, nova),
+        independent=_independent(kind, expect, nova),
     )
-    return await _apply(fm, turn)
 
 
 async def submit_fast_yes_no(fm: FlowManager) -> NodeResult:
@@ -646,7 +662,16 @@ def _address_from_nova(text: str) -> dict[str, str]:
     return out
 
 
+# Said before the number: "yeah, my account number is ...", "it's ...".
+_ACCOUNT_LEAD_IN = re.compile(
+    r"^\s*(?:(?:yes|yeah|sure|so|um|uh|okay|ok)[\s,.]+)*"
+    r"(?:(?:(?:my|the)\s+)?account\s+(?:number|no\.?)(?:\s+is)?[\s,:]+|it'?s\s+|it\s+is\s+)?",
+    re.IGNORECASE,
+)
+
+
 def _account(text: str) -> str:
+    text = _ACCOUNT_LEAD_IN.sub("", text.replace("\u2019", "'"), count=1)
     cleaned = clean_id(text, _ACCOUNT_PATTERN)
     if cleaned:
         return cleaned

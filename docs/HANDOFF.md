@@ -70,15 +70,30 @@ User decision: keep the keyterms, make the name check stricter. Done:
   address still fails on them. Email and street are still keyterm-hinted (open question).
 - The user's `.env` had `TPV360_NAME_CONFIRMATION_THRESHOLD=0.85`: set it to 0.90.
 
+Live call on lead 225 (15 Dec, 12:48 UTC): name, address, phone, holder passed; the email looped
+and the call declined (281 written, 6 saves). **Lead 225 is used up.** The container still had
+name threshold 0.85 (`.env` not changed yet). Causes, replayed offline: the recognizer's sentence
+full stop ("...dot com.") failed the correct email; it was read back letter by letter as a new
+email, then "What is the correct email?" looped on "yes". Fixed (user: "each field should be
+perfect", no loops):
+- `normalize_email`: trailing punctuation, spelled letters with commas / full stops / hyphens,
+  "at the rate (of)", "at sign", "number seven", lead-ins ("my email is", "it's"). Account
+  numbers drop lead-ins ("my account number is") too.
+- Email read-back `say_email`: name part spelled, common domains said as words.
+- "No" at the email read-back -> spell once more; a spelling at the read-back is checked against
+  the record first; every spelling is a try (said + 2 spellings), then decline. No loop.
+- Bench `tests/unit/test_spoken_forms.py`: every identity field, right answers written the ways
+  the recognizers write them must pass in one turn; wrong ones never pass. Uses the live-call
+  turn builder `customer_stage.identity_turn`. Add a row for every new form seen on a call.
+
 ## Next steps
 
-1. Live test (user) on `phase-6c-address` (after setting `.env` name threshold to 0.90): say a wrong
-   first name and check Claire asks to spell it. Rebuild (`docker compose --profile dev up -d --build
-   claire`), call, rep stage 161 / A1309 / a fresh valid lead, then the customer part. Check the
-   address passes in one answer (ZIP said digit by digit), and the full call ends with all saves,
-   verification and one disconnected 279. Leads 222 and 223 return "Invalid Lead"; check a lead
-   first: `uv run python scripts/capture_lead.py --client 161 --agent A1309 --lead <ref>`.
-   Lead 225 was still valid after both 15 Dec calls (nothing was finalized).
+1. Live test (user) on `phase-6c-address`: set `.env` `TPV360_NAME_CONFIRMATION_THRESHOLD=0.90`,
+   rebuild (`docker compose --profile dev up -d --build claire`), call with a NEW valid lead
+   (222, 223 and 225 are used up; check first: `uv run python scripts/capture_lead.py --client
+   161 --agent A1309 --lead <ref>`). Check: a wrong first name is asked to be spelled; the
+   address passes in one answer; the email passes in one answer (and a "no" at a read-back asks
+   to spell again); the full call ends with all saves, verification and one disconnected 279.
 2. When a full call verifies, PR `phase-6c-address` -> `main` and merge. Then Phase 9 (AWS
    Ubuntu deploy).
 3. Minor: customer turns log `stt_to_decision_ms=0` (mark_user_stopped not wired for them).

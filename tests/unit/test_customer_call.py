@@ -277,3 +277,38 @@ async def test_caller_asks_to_stop_ends_incomplete_without_writes() -> None:
         assert call.tpv.of("verify") == []
         assert call.tpv.of("event") == [("event", "disconnected", None)]
         assert "end_call:asked_for_human" in call.calls.state.flags
+
+
+@pytest.mark.asyncio
+async def test_email_with_a_full_stop_and_a_lead_in_passes_in_one_turn() -> None:
+    """Live call 15 Dec: the recognizer's sentence full stop failed a correct email."""
+    async with CustomerCall() as call:
+        await _to_email(call)
+        said = await call.turn(
+            "My email is priya dot sharma at gmail dot com.",
+            plan=identity(email="My email is priya dot sharma at gmail dot com."),
+        )
+        assert "account number" in said
+        assert P.ASK_SPELL.format(part="email address") not in said
+
+
+@pytest.mark.asyncio
+async def test_no_at_the_email_read_back_asks_to_spell_again_never_for_the_correct_email() -> None:
+    async with CustomerCall() as call:
+        await _to_email(call)
+        said = await call.turn("priya at yahoo dot com", plan=identity(email="priya@yahoo.com"))
+        assert P.ASK_SPELL.format(part="email address") in said
+        said = await call.turn(
+            "p r i y a dot s h a r n a at gmail dot com",
+            plan=identity(spelled="p r i y a dot s h a r n a at gmail dot com"),
+        )
+        assert said.startswith("Just to confirm") and "at gmail dot com" in said
+        said = await call.turn("no")
+        assert P.ASK_SPELL_AGAIN.format(part="email address") in said
+        assert "What is the correct" not in said
+        said = await call.turn(
+            "P, R, I, Y, A, dot, S, H, A, R, M, A, at gmail dot com.",
+            plan=identity(spelled="P R I Y A . S H A R M A @ gmail.com"),
+        )
+        assert "account number" in said
+        assert call.tpv.of("edit") == []

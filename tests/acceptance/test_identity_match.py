@@ -83,3 +83,22 @@ def test_the_record_email_however_it_is_transcribed_matches(heard):
 )
 def test_a_different_email_never_matches(heard):
     assert not match_email(RECORD_EMAIL, heard), normalize_email(heard)
+
+
+@pytest.mark.parametrize(
+    "heard",
+    [
+        "My email is steve dash parker seven at gmail dot com.",
+        "my email address is steve-parker7@gmail.com",
+        "It's steve-parker7@gmail.com",
+        "Yeah, it is steve dash parker seven at gmail dot com",
+        "Sure. The email is steve-parker7 at gmail dot com.",
+    ],
+)
+def test_lead_in_words_before_an_email_are_ignored(heard):
+    assert match_email(RECORD_EMAIL, heard), normalize_email(heard)
+
+
+def test_an_email_that_starts_like_a_lead_in_is_kept():
+    assert normalize_email("mymail at x dot com") == "mymail@x.com"
+    assert normalize_email("its dot me at x dot com") == "its.me@x.com"

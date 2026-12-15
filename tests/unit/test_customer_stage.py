@@ -179,3 +179,17 @@ def test_the_raw_address_reading_keeps_the_parts_only_the_model_heard() -> None:
             "zip": "43001",
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "My account number is 563206503745.",
+        "Account number 5632 0650 3745",
+        "yeah it's five six three two zero six five zero three seven four five",
+        "the account number is 56320650-3745.",
+    ],
+)
+def test_lead_in_words_before_an_account_number_are_dropped(text: str) -> None:
+    reading = primary_reading(IdentityKind.ACCOUNT_NUMBER, Expect.VALUE, {}, text)
+    assert reading == {"account_number": "563206503745"}

@@ -48,6 +48,11 @@ def match_phone(record: str, heard: str) -> bool:
 
 
 _EMAIL_SYMBOL_WORDS = r"(?:at|dot|underscore|dash|hyphen|plus)"
+# Said before the address: "yeah, my email is ...", "it's ...". Only these exact phrases.
+_EMAIL_LEAD_IN = re.compile(
+    r"^\s*(?:(?:yes|yeah|sure|so|um|uh|okay|ok)[\s,.]+)*"
+    r"(?:(?:(?:my|the)\s+)?e-?mail(?:\s+address)?\s+is\s+|it's\s+|it\s+is\s+|that's\s+)?"
+)
 
 
 def normalize_email(value: str) -> str:
@@ -55,7 +60,7 @@ def normalize_email(value: str) -> str:
     "dash", "at the rate"), spelled letters with commas, full stops or hyphens between them
     ("S, T, E", "S. T. E.", "S-T-E"), "number seven", and sentence punctuation at the end.
     A dash is only a dash when said: hyphens between spelled letters are separators."""
-    v = " " + value.strip().lower() + " "
+    v = " " + _EMAIL_LEAD_IN.sub("", value.lower().replace("\u2019", "'"), count=1).strip() + " "
     v = re.sub(r"[,;!?]", " ", v)
     v = re.sub(r"\bat\s+(?:the\s+rate(?:\s+of)?|sign|symbol)\b", " at ", v)
     # "S. T. E." and "Dash." -> letters and words without their full stops
