@@ -23,7 +23,6 @@ from claire.runtime.rep_stage import (
     ASK_AGENT,
     ASK_CLIENT,
     ASK_LEAD,
-    CUSTOMER_NEXT,
     FILLER,
     HANDOVER_LINE,
     HANDOVER_STILL,
@@ -435,15 +434,25 @@ async def test_handover_timeout_ends_the_call() -> None:
 @pytest.mark.asyncio
 async def test_customer_ready_cancels_the_handover_timer() -> None:
     fm = _flow(FakeTPV([]), _settings(customer_handover_wait_seconds=30))
+    fm.state["script"] = load_lead(_lead_body())
     await arm_handover({}, fm)
     task = fm.state["handover_task"]
     result, node = await customer_ready({}, fm)
-    assert result == {"status": "ended"}
-    assert node["name"] == "end"
-    assert _spoken(node) == CUSTOMER_NEXT
+    assert result == {"status": "ok"}
+    assert node["name"].startswith("customer_")
+    assert _spoken(node)
     assert task.cancelled()
     assert fm.state["customer_ready"] is True
-    assert "customer_ready" in fm.state["calls"].state.flags
+    assert fm.state["calls"].state.stage is Stage.CUSTOMER
+
+
+@pytest.mark.asyncio
+async def test_customer_ready_without_a_script_ends_with_the_preflight_line() -> None:
+    fm = _flow(FakeTPV([]))
+    result, node = await customer_ready({}, fm)
+    assert result == {"status": "ended"}
+    assert _spoken(node) == PREFLIGHT_LINE
+    assert "script_preflight_failed" in fm.state["calls"].state.flags
 
 
 @pytest.mark.asyncio
@@ -507,9 +516,10 @@ async def test_handover_nudges_once_at_the_halfway_point() -> None:
 @pytest.mark.asyncio
 async def test_customer_ready_speaks_the_introduction_when_set() -> None:
     fm = _flow(FakeTPV([]), _settings(tpv360_customer_introduction="Welcome, this is Claire."))
+    fm.state["script"] = load_lead(_lead_body())
     result, node = await customer_ready({}, fm)
-    assert result == {"status": "ended"}
-    assert _spoken(node) == f"Welcome, this is Claire. {CUSTOMER_NEXT}"
+    assert result == {"status": "ok"}
+    assert _spoken(node).startswith("Welcome, this is Claire. ")
 
 
 @pytest.mark.asyncio

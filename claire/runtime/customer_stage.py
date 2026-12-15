@@ -620,7 +620,7 @@ def _spoken_digits(text: str) -> str:
 
 def _nova_text(fm: FlowManager) -> str:
     hearing = fm.state.pop("id_hearing", None)
-    if not isinstance(hearing, dict) or hearing.get("nova_late") and not hearing.get("nova_text"):
+    if not isinstance(hearing, dict) or (hearing.get("nova_late") and not hearing.get("nova_text")):
         return ""
     text = hearing.get("nova_text")
     return text if isinstance(text, str) else ""

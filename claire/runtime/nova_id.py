@@ -48,6 +48,7 @@ def hearing_kind(node: str) -> str:
         return "customer"
     return ""
 
+
 FinalHandler = Callable[..., Awaitable[None]]
 
 
