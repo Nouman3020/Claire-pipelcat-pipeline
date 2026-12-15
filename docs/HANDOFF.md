@@ -47,8 +47,12 @@ live-tested. Changes, all asked for by the user on 15 Dec:
    rep stage 161 / A1309 / 1010000000222, then the customer part with the newdev lead's real
    details. Check: no name in the greeting; a wrong name gets 3 tries; side questions answered and
    the question repeated; full call -> 16 saves, verification, one disconnected 279.
-2. Note: the test lead may already be finalized on newdev by the earlier decline; if validate-lead
-   rejects it, ask TPV360 for a fresh test lead (or a reset).
+2. Test leads: 1010000000222 is used up (TPV360 "Invalid Lead" since the 15 Dec decline).
+   1010000000223 (given 15 Dec) also returns "Invalid Lead" for 161 / A1309 (both cases); waiting
+   on TPV360 to check its agent/status. Check any lead before calling:
+   `uv run python scripts/capture_lead.py --client 161 --agent A1309 --lead <ref>`.
+   Pre-call check of lead 223's persona found and fixed two matching bugs (record street with no
+   house number; "seven" in a spoken email).
 3. When a full call verifies, open a PR `phase-6b-customer-ux` -> `main` and merge. Then Phase 9
    (AWS Ubuntu deploy).
 
