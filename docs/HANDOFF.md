@@ -41,20 +41,34 @@ live-tested. Changes, all asked for by the user on 15 Dec:
 - Rep `clarify` and customer repeat fallback return `NO_RESPONSE` (no second LLM run).
 - Logs: customer turns labelled `stage=customer`; settle log shows `disposition=` and `saved=`.
 
+`phase-6b-customer-ux` pushed (15 Dec); the user merges it into `main`. Live call on lead
+1010000000225 (15 Dec): name, address, phone, holder and email passed, then the user hung up at
+the account number (settle `disposition_unresolved`, nothing written: correct). The address took
+~5 turns. Cause, replayed offline: a ZIP said as words with punctuation ("two one four zero
+one.") was lost, so Claire asked for a ZIP the caller had just said.
+
+Branch `phase-6c-address` (from `phase-6b-customer-ux`), "address should be more smooth":
+- Spoken numbers read properly for ZIP and DOB (`customer_stage._number_runs`): punctuation and
+  hyphens between digits, "oh", "twenty one four oh one", "21 401", "double oh"; the ZIP is the
+  last 5/9 digits said together; "to/for/o" are digits only between digits.
+- Street matching: lead-in words ignored ("it's", "my address is", "the"); a record street with
+  no house number (a named place) matches when its name is inside a longer answer. The raw
+  address reading keeps the model's state/city.
+- Follow-ups: "Thank you. Could you also give me the {parts}?"; asked again "Sorry, I didn't
+  catch the {parts}..." (ZIP: "...digit by digit"). The first ask is free; each repeat ask for
+  the same missing parts is one of the 3 tries (no endless loop), flag `address_incomplete`.
+
 ## Next steps
 
-1. Live test (user) on this branch: rebuild (`docker compose --profile dev up -d --build`), call,
-   rep stage 161 / A1309 / 1010000000222, then the customer part with the newdev lead's real
-   details. Check: no name in the greeting; a wrong name gets 3 tries; side questions answered and
-   the question repeated; full call -> 16 saves, verification, one disconnected 279.
-2. Test leads: 1010000000222 is used up (TPV360 "Invalid Lead" since the 15 Dec decline).
-   1010000000223 (given 15 Dec) also returns "Invalid Lead" for 161 / A1309 (both cases); waiting
-   on TPV360 to check its agent/status. Check any lead before calling:
-   `uv run python scripts/capture_lead.py --client 161 --agent A1309 --lead <ref>`.
-   Pre-call check of lead 223's persona found and fixed two matching bugs (record street with no
-   house number; "seven" in a spoken email).
-3. When a full call verifies, open a PR `phase-6b-customer-ux` -> `main` and merge. Then Phase 9
-   (AWS Ubuntu deploy).
+1. Live test (user) on `phase-6c-address`: rebuild (`docker compose --profile dev up -d --build
+   claire`), call, rep stage 161 / A1309 / a fresh valid lead, then the customer part. Check the
+   address passes in one answer (ZIP said digit by digit), and the full call ends with all saves,
+   verification and one disconnected 279. Leads 222 and 223 return "Invalid Lead"; check a lead
+   first: `uv run python scripts/capture_lead.py --client 161 --agent A1309 --lead <ref>`.
+   Lead 225 may also be used up after the 15 Dec hang-up; check it.
+2. When a full call verifies, PR `phase-6c-address` -> `main` and merge. Then Phase 9 (AWS
+   Ubuntu deploy).
+3. Minor: customer turns log `stt_to_decision_ms=0` (mark_user_stopped not wired for them).
 
 ## Phase 6 requirements (approved)
 

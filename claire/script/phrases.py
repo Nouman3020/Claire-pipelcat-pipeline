@@ -14,7 +14,11 @@ REASK_VALUE = "Sorry, I didn't catch that."
 ASK_FULL_NAME = "Could you please tell me your full name, first and last?"
 ASK_SPELL = "Could you spell your {part} for me, please?"
 ASK_SPELL_AGAIN = "Sorry, I didn't quite get that. Could you spell your {part} once more, slowly?"
-ADDRESS_ASK_MISSING = "Thank you. And what is the {parts}?"
+ADDRESS_ASK_MISSING = "Thank you. Could you also give me the {parts}?"
+ADDRESS_ASK_MISSING_AGAIN = (
+    "Sorry, I didn't catch the {parts}. Could you say that once more, please?"
+)
+ADDRESS_ZIP_AGAIN = "Sorry, I didn't catch the ZIP code. Could you say it digit by digit, please?"
 ADDRESS_REPEAT = "I may have misheard. Could you repeat the {parts}, please?"
 ADDRESS_REPEAT_SLOW = "Sorry, I still didn't get that. Could you say the {parts} once more, slowly?"
 REPEAT_VALUE = "I may have misheard. Could you repeat your {label}, please?"
