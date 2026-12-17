@@ -101,13 +101,27 @@ empty; flag `record_name_parts_differ`), stale fields are not keyterms, and
 `scripts/check_lead.py` reports before a call whether a lead's copies agree (prints tag names
 and agree/differ only, never values).
 
+User requests 17 Dec (commits 33f815f, aa9089e and the pronunciation commit):
+- Address: if part of the answer fits the record (a matching part, the street name without its
+  number, a close street name, the right house number) but is not complete and right, Claire
+  asks once, free: "Thank you. Could you give me the full address, with the street address,
+  state and ZIP code?" (`AddressCheck.partly`, engine `_ask_full_address`). Parts already right
+  are kept. Nothing fits -> wrong try at once. Required parts stay street, state, ZIP (user
+  confirmed).
+- Agent ID: the "B as in Bravo" hint only from the second miss (not found or not heard,
+  `AGENT_SPELL_AFTER` = 2); the first miss gets "Could you say it again, a little slower?".
+- Everything Claire says passes `speech.pronounce` in the Cartesia text transforms
+  (`pipeline.TTS_TRANSFORMS`): "TPV360" / "TPV 360" is said "TPV three sixty". Saved answers
+  keep the original text.
+
 ## Next steps
 
 1. Live test (user) on `phase-6c-address`: set `.env` `TPV360_NAME_CONFIRMATION_THRESHOLD=0.90`,
    rebuild (`docker compose --profile dev up -d --build claire`), call with a NEW valid lead
    (222, 223, 225 and 227 are used up; check first: `uv run python scripts/check_lead.py --client
    161 --agent A1309 --lead <ref>`; fix any WARNING in the TPV backend before calling). Check: a wrong first name is asked to be spelled; the
-   address passes in one answer; the email passes in one answer (and a "no" at a read-back asks
+   address passes in one answer (part of an address gets one "full address" ask); the agent ID
+   letter hint comes only after two misses; the opening says "TPV three sixty"; the email passes in one answer (and a "no" at a read-back asks
    to spell again); the full call ends with all saves, verification and one disconnected 279.
 2. When a full call verifies, PR `phase-6c-address` -> `main` and merge. Then Phase 9 (AWS
    Ubuntu deploy).

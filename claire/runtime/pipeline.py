@@ -56,6 +56,7 @@ from pipecat.transports.websocket.fastapi import (
 )
 from pipecat.turns.user_mute import AlwaysUserMuteStrategy, FunctionCallUserMuteStrategy
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
+from pipecat.utils.text.transforms import TextTransform
 from pipecat.workers.runner import WorkerRunner
 
 from claire.config import Settings
@@ -71,6 +72,7 @@ from claire.runtime.nova_id import (
 )
 from claire.runtime.turn_clock import mark_decision, mark_llm_end, mark_llm_start, turn_metrics
 from claire.runtime.turn_guard import fast_busy, spawn_fast
+from claire.speech import pronounce
 
 # Twilio native rate. Serializer and pipeline both use it, so the resampler is a no-op.
 AUDIO_SAMPLE_RATE = CALLER_SAMPLE_RATE
@@ -78,6 +80,14 @@ AUDIO_SAMPLE_RATE = CALLER_SAMPLE_RATE
 # Patient end-of-turn while the rep reads IDs. Reference tune_stt uses the same values.
 PATIENT_EOT = 0.85
 IDLE_PROMPT = "Are you still there?"
+
+
+async def _pronounce(text: str, _text_type: str) -> str:
+    return pronounce(text)
+
+
+# Run on every line Claire speaks, just before Cartesia (the context keeps the original text).
+TTS_TRANSFORMS: list[tuple[str, TextTransform]] = [("*", _pronounce)]
 
 
 class SpeechWatch:
@@ -574,6 +584,7 @@ def build_runtime(
     tts = CartesiaTTSService(
         api_key=settings.cartesia_api_key.get_secret_value(),
         settings=CartesiaTTSService.Settings(voice=settings.cartesia_voice_id),
+        text_transforms=TTS_TRANSFORMS,
     )
     mute = ProtectedReads()
     calls = FunctionMute()

@@ -100,3 +100,9 @@ A failed identity check (or a "no") follows the four is_editable x continue_on_n
 ## 4. The TPV calls on one successful call
 
 `call-events(created)` -> `validate-client` -> `validate-agent` -> `validate-lead` -> [`edit-tag` x corrections] -> `save-answers` x answers -> `verification` -> `call-events(disconnected)`.
+
+## Pronunciation
+
+Every line Claire speaks passes `claire.speech.pronounce` in the Cartesia text transforms, just
+before TTS: "TPV360" / "TPV 360" is said "TPV three sixty". Saved answers and logs keep the
+original text.

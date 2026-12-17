@@ -17,7 +17,7 @@ from pydantic import SecretStr
 
 from claire.config import Settings
 from claire.runtime.call import begin_call, run_call
-from claire.runtime.pipeline import PATIENT_EOT, ProtectedReads
+from claire.runtime.pipeline import PATIENT_EOT, TTS_TRANSFORMS, ProtectedReads
 from claire.runtime.rep_stage import ASK_CLIENT, ROLE, UNABLE_LINE
 from claire.server.state import CallDeps
 
@@ -105,6 +105,7 @@ async def test_run_call_builds_without_network(monkeypatch: pytest.MonkeyPatch) 
     assert "system_instruction" not in constructed["llm"]
     assert llm_settings.system_instruction == ROLE
     assert tts_settings.voice == "voice-1"
+    assert constructed["tts"]["text_transforms"] == TTS_TRANSFORMS
     assert constructed["workers"] == {"count": 1}
     assert constructed["runner"]["handle_sigint"] is False
     assert constructed["runner"]["handle_sigterm"] is False
@@ -189,3 +190,18 @@ async def test_begin_call_starts_the_opening_after_created() -> None:
     assert node["name"] == "opening"
     assert ASK_CLIENT in node["pre_actions"][-1]["text"]
     assert "Hello from the test." in node["pre_actions"][-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_the_real_tts_says_tpv360_as_tpv_three_sixty() -> None:
+    """Every spoken line passes the real Cartesia service's text transforms: the opening text
+    from .env, script lines and side answers all say "TPV three sixty"."""
+    from pipecat.services.cartesia.tts import CartesiaTTSService
+
+    tts = CartesiaTTSService(
+        api_key="test-key",
+        settings=CartesiaTTSService.Settings(voice="voice-1"),
+        text_transforms=TTS_TRANSFORMS,
+    )
+    spoken = await tts._transform_text("This is Claire with TPV360. TPV 360 is independent.", "*")
+    assert spoken == "This is Claire with TPV three sixty. TPV three sixty is independent."

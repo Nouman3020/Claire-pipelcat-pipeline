@@ -9,7 +9,7 @@ from claire.matching.address import (
     meta_part,
     state_like,
 )
-from claire.speech import for_speech
+from claire.speech import for_speech, pronounce
 
 
 @pytest.mark.parametrize(
@@ -70,3 +70,18 @@ def test_an_uncommon_email_domain_is_spelled_too():
     from claire.speech import say_email, spell_out
 
     assert say_email("a@xy.io") == spell_out("a") + ", at, " + spell_out("xy.io")
+
+
+@pytest.mark.parametrize(
+    "text,spoken",
+    [
+        ("This call is with TPV360.", "This call is with TPV three sixty."),
+        ("TPV 360 is independent.", "TPV three sixty is independent."),
+        ("tpv360's team", "TPV three sixty's team"),
+        ("TPV-360", "TPV three sixty"),
+        ("Call 360 times", "Call 360 times"),
+        ("plain text", "plain text"),
+    ],
+)
+def test_the_company_name_is_said_as_tpv_three_sixty(text, spoken):
+    assert pronounce(text) == spoken

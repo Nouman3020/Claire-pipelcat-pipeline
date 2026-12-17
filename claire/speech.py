@@ -160,6 +160,15 @@ def for_speech(text: str) -> str:
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
+_BRAND = re.compile(r"\bTPV[\s-]*360\b", re.IGNORECASE)
+
+
+def pronounce(text: str) -> str:
+    """Words the voice must say a set way. Runs on everything Claire says, just before TTS;
+    saved answers keep the original text. "TPV360" / "TPV 360" -> "TPV three sixty"."""
+    return _BRAND.sub("TPV three sixty", text)
+
+
 def alnum(value: str) -> str:
     """Letters and digits only, lower case: "56320650-374-5" -> "563206503745"."""
     return re.sub(r"[^a-z0-9]", "", value.lower())
