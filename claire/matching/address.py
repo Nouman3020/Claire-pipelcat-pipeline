@@ -146,6 +146,8 @@ CODES = set(STATES.values())
 PARTS = ("street", "unit", "city", "county", "state", "zip")
 DEFAULT_REQUIRED = ("street", "state", "zip")
 STREET_THRESHOLD = 0.88
+# A street name this close (or the same house number) makes an answer "partly right".
+STREET_CLOSE = 0.80
 # Said before the street: "it's 123 Main Street", "my address is ...". Compared as words.
 LEAD_INS = (
     ("my", "address", "is"),
@@ -190,6 +192,10 @@ class AddressCheck(BaseModel):
     missing: list[str] = Field(default_factory=list)  # required parts not yet heard, in PARTS order
     mismatched: list[str] = Field(default_factory=list)  # required parts heard but different
     optional_mismatched: list[str] = Field(default_factory=list)
+    # Something heard fits the record: a part that matches, the street name without its
+    # number, a close street name or the right house number. Claire then asks once for the
+    # full address instead of counting a wrong try.
+    partly: bool = False
 
 
 class AddressSlots(BaseModel):
@@ -334,6 +340,21 @@ def _named_place_within(record: str, heard: str) -> bool:
     return False
 
 
+def _street_close(record: Address, heard: Address) -> bool:
+    """The street fits a bit: the same house number, or a close street name."""
+    rn, rs = split_street(record.street)
+    hn, hs = split_street(heard.street)
+    if rn and rn == hn:
+        return True
+    if not rs or not hs:
+        return False
+    return (
+        rs == hs
+        or jellyfish.jaro_winkler_similarity(rs, hs) >= STREET_CLOSE
+        or _named_place_within(rs, hs)
+    )
+
+
 def _street_complete(heard: Address, record: Address) -> bool:
     """Name always; the house number only when the record's street has one."""
     number, name = split_street(heard.street)
@@ -345,6 +366,7 @@ def check_address(
     record: Address, heard: Address, required: tuple[str, ...] = DEFAULT_REQUIRED
 ) -> AddressCheck:
     missing, mismatched, optional_mismatched = [], [], []
+    partly = False
     for part in PARTS:
         value = getattr(heard, part)
         if part in required:
@@ -352,8 +374,15 @@ def check_address(
                 missing.append(part)
             elif not _part_equal(part, record, heard):
                 mismatched.append(part)
-        elif value and getattr(record, part) and not _part_equal(part, record, heard):
-            optional_mismatched.append(part)
+            else:
+                partly = True
+        elif value and getattr(record, part):
+            if _part_equal(part, record, heard):
+                partly = True
+            else:
+                optional_mismatched.append(part)
+    if heard.street and record.street and _street_close(record, heard):
+        partly = True
     if mismatched:
         status = AddressStatus.MISMATCH
     elif missing:
@@ -365,6 +394,7 @@ def check_address(
         missing=missing,
         mismatched=mismatched,
         optional_mismatched=optional_mismatched,
+        partly=partly,
     )
 
 

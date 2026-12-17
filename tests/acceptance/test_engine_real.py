@@ -165,6 +165,9 @@ def test_account_number_with_dashes_and_spoken_digits_matches(engine):
 def test_moved_address_is_read_back_and_edited_field_by_field(engine):
     to(engine, "address")
     step = engine.handle(value(street="45 Oak Avenue", state="IL", zip="62704"))
+    # the state fits: one free ask for the full address
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
+    step = engine.handle(value(street="45 Oak Avenue", zip="62704"))
     assert step.say == P.ADDRESS_REPEAT.format(parts="street address and ZIP code")
     step = engine.handle(value(street="45 Oak Avenue", zip="62704"))
     assert step.say == P.ADDRESS_REPEAT_SLOW.format(parts="street address and ZIP code")
@@ -191,6 +194,7 @@ def test_moved_address_is_read_back_and_edited_field_by_field(engine):
 def test_new_state_is_written_in_the_records_format(engine):
     to(engine, "address")
     engine.handle(value(street="123 Main Street", state="WI", zip="62701"))
+    engine.handle(value(state="Wisconsin"))  # after the free full-address ask
     engine.handle(value(state="Wisconsin"))
     step = engine.handle(value(state="Wisconsin"))
     engine.handle(YES)
@@ -203,6 +207,7 @@ def test_new_state_is_written_in_the_records_format(engine):
 def test_address_edit_failure_ends_incomplete_without_changing_the_record(engine):
     to(engine, "address")
     engine.handle(value(street="45 Oak Avenue", state="IL", zip="62701"))
+    engine.handle(value(street="45 Oak Avenue"))  # after the free full-address ask
     engine.handle(value(street="45 Oak Avenue"))
     engine.handle(value(street="45 Oak Avenue"))
     engine.handle(YES)

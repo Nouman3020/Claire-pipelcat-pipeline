@@ -182,11 +182,11 @@ def test_first_name_only_asks_for_full_name(engine):
 # ----------------------------------------------------------------- address
 
 
-def test_address_in_pieces_asks_only_for_missing_required_parts(engine):
+def test_part_of_the_address_that_fits_asks_once_for_the_full_address(engine):
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     step = engine.handle(value(zip="62701"))
-    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address and state")
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
     assert step.expect == Expect.VALUE and step.question_key == "5001:3"
     step = engine.handle(value(state="Illinois", street="one two three Main Street"))
     assert step.say == P.join(P.ACK, EMAIL_Q)
@@ -199,9 +199,12 @@ def test_address_in_one_go(engine):
 
 
 def test_address_mismatch_gets_three_tries_then_declines(engine):
+    """A partly right first answer gets the free full-address ask; then three wrong tries."""
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     step = engine.handle(value(street="125 Main St", state="IL", zip="62701"))
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
+    step = engine.handle(value(street="125 Main St"))
     assert step.say == P.ADDRESS_REPEAT.format(parts="street address")
     step = engine.handle(value(street="125 Main St"))
     assert step.say == P.ADDRESS_REPEAT_SLOW.format(parts="street address")
@@ -417,7 +420,7 @@ def test_missing_address_parts_are_not_wrong_tries(engine):
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     step = engine.handle(value(zip="62701"))
-    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address and state")
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
     step = engine.handle(value(state="Illinois"))
     assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address")
     step = engine.handle(value(street="125 Main St"))  # wrong street: try 1
@@ -430,8 +433,8 @@ def test_a_missing_street_is_asked_for_again_in_plain_words(engine):
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     step = engine.handle(value(state="IL", zip="62701"))
-    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="street address")
-    step = engine.handle(value(state="Illinois"))  # still no street
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
+    step = engine.handle(value(state="Illinois"))  # still no street: try 1
     assert step.say == P.ADDRESS_ASK_MISSING_AGAIN.format(parts="street address")
     step = engine.handle(value(street="123 Main Street"))
     assert step.question_key == "5001:4"
@@ -443,7 +446,7 @@ def test_a_zip_code_that_never_comes_through_is_asked_digit_by_digit_then_declin
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     step = engine.handle(value(street="123 Main Street", state="IL"))
-    assert step.say == P.ADDRESS_ASK_MISSING.format(parts="ZIP code")
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
     step = engine.handle(value(state="IL"))  # try 1
     assert step.say == P.ADDRESS_ZIP_AGAIN
     step = engine.handle(value(state="IL"))  # try 2
@@ -451,6 +454,40 @@ def test_a_zip_code_that_never_comes_through_is_asked_digit_by_digit_then_declin
     step = engine.handle(value(state="IL"))  # try 3
     assert step.outcome == Outcome.DECLINED
     assert "address_incomplete:5001:3" in engine.flags
+
+
+def test_a_close_street_name_alone_gets_the_full_address_ask_then_passes(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    step = engine.handle(value(street="Main Street"))
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
+    assert not engine.flags
+    step = engine.handle(value(street="123 Main Street", state="Illinois", zip="62701"))
+    assert step.question_key == "5001:4"
+
+
+def test_the_full_address_ask_keeps_the_parts_already_right(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    step = engine.handle(value(street="123 Main Street"))
+    assert step.say == P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code")
+    step = engine.handle(value(state="IL", zip="62701"))
+    assert step.question_key == "5001:4"
+
+
+def test_the_full_address_ask_is_asked_only_once(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    engine.handle(value(zip="62701"))
+    step = engine.handle(value(street="125 Main St", state="IL"))  # wrong number: try 1
+    assert step.say == P.ADDRESS_REPEAT.format(parts="street address")
+
+
+def test_an_address_where_nothing_fits_is_a_wrong_try_at_once(engine):
+    engine.start()
+    engine.handle(value(name="Priya Sharma"))
+    step = engine.handle(value(street="45 N Oak Ave", state="TX", zip="75001"))
+    assert step.say == P.ADDRESS_REPEAT.format(parts="street address, state and ZIP code")
 
 
 def test_a_zip_code_heard_on_the_re_ask_passes(engine):
@@ -473,6 +510,7 @@ def test_policy_can_refuse_address_updates_even_when_the_script_allows_them(raw_
     engine.start()
     engine.handle(value(name="Priya Sharma"))
     engine.handle(value(street="9 Elm Road", state="IL", zip="62701"))
+    engine.handle(value(street="9 Elm Road"))  # after the free full-address ask
     engine.handle(value(street="9 Elm Road"))
     step = engine.handle(value(street="9 Elm Road"))
     assert step.done and step.outcome == Outcome.DECLINED  # no read-back, no update offer

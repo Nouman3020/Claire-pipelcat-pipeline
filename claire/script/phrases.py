@@ -14,6 +14,7 @@ REASK_VALUE = "Sorry, I didn't catch that."
 ASK_FULL_NAME = "Could you please tell me your full name, first and last?"
 ASK_SPELL = "Could you spell your {part} for me, please?"
 ASK_SPELL_AGAIN = "Sorry, I didn't quite get that. Could you spell your {part} once more, slowly?"
+ADDRESS_ASK_FULL = "Thank you. Could you give me the full address, with the {parts}?"
 ADDRESS_ASK_MISSING = "Thank you. Could you also give me the {parts}?"
 ADDRESS_ASK_MISSING_AGAIN = (
     "Sorry, I didn't catch the {parts}. Could you say that once more, please?"

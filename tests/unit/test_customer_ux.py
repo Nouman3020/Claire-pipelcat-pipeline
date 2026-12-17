@@ -115,13 +115,26 @@ async def test_a_name_both_recognizers_heard_passes_at_once() -> None:
 
 
 @pytest.mark.asyncio
-async def test_partial_address_asks_only_for_the_missing_parts() -> None:
+async def test_part_of_the_address_asks_for_the_full_address_by_its_parts() -> None:
     async with CustomerCall() as call:
         await _to_address(call)
         said = await call.turn("six two seven zero one", plan=identity(zip="62701"))
-        assert P.ADDRESS_ASK_MISSING.format(parts="street address and state") in said
+        assert P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code") in said
         said = await call.turn(
             "123 Main Street, Illinois", plan=identity(street="123 Main Street", state="Illinois")
+        )
+        assert "telephone number" in said
+
+
+@pytest.mark.asyncio
+async def test_a_street_name_without_its_number_asks_for_the_full_address() -> None:
+    async with CustomerCall() as call:
+        await _to_address(call)
+        said = await call.turn("Main Street", plan=identity(street="Main Street"))
+        assert P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code") in said
+        said = await call.turn(
+            "123 Main Street, Illinois, 62701",
+            plan=identity(street="123 Main Street", state="Illinois", zip="62701"),
         )
         assert "telephone number" in said
 
@@ -148,7 +161,7 @@ async def test_a_zip_code_not_heard_is_asked_again_digit_by_digit() -> None:
             "123 Main Street, Illinois",
             plan=identity(street="123 Main Street", state="Illinois"),
         )
-        assert P.ADDRESS_ASK_MISSING.format(parts="ZIP code") in said
+        assert P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code") in said
         said = await call.turn("it's in Illinois", plan=identity(state="Illinois"))
         assert P.ADDRESS_ZIP_AGAIN in said
         said = await call.turn("six two seven zero one.", plan=identity())
@@ -163,6 +176,9 @@ async def test_wrong_address_three_times_declines_without_offering_an_update() -
             "9 Elm Road, Springfield, Illinois 62701",
             plan=identity(street="9 Elm Road", city="Springfield", state="Illinois", zip="62701"),
         )
+        # city, state and ZIP fit: one free ask
+        assert P.ADDRESS_ASK_FULL.format(parts="street address, state and ZIP code") in said
+        said = await call.turn("9 Elm Road", plan=identity(street="9 Elm Road"))
         assert P.ADDRESS_REPEAT.format(parts="street address") in said
         said = await call.turn("9 Elm Road", plan=identity(street="9 Elm Road"))
         assert P.ADDRESS_REPEAT_SLOW.format(parts="street address") in said

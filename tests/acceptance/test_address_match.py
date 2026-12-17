@@ -135,3 +135,37 @@ def test_a_named_place_is_found_inside_a_longer_answer():
 def test_a_different_named_place_is_still_a_mismatch():
     for said in ("Riverside Spring Fair", "Lakeview Mall", "the harvest fair"):
         assert _street(VENUE, said, "OH", "43001") == AddressStatus.MISMATCH, said
+
+
+# "Partly right": something the caller said fits the record, so Claire asks once for the
+# full address instead of counting a wrong try.
+
+
+def test_a_correct_part_makes_the_answer_partly_right():
+    assert check_address(RECORD, Address(zip="62701")).partly
+    assert check_address(RECORD, Address(state="Illinois")).partly
+    assert check_address(RECORD, Address(city="Springfield")).partly
+
+
+def test_the_street_name_without_its_number_is_partly_right():
+    check = check_address(RECORD, Address(street="Main Street"))
+    assert check.missing == ["street", "state", "zip"]
+    assert check.partly
+
+
+def test_a_close_street_with_the_wrong_number_is_partly_right():
+    check = check_address(RECORD, Address(street="125 Main St"))
+    assert check.mismatched == ["street"]
+    assert check.partly
+
+
+def test_the_right_house_number_on_a_different_street_is_partly_right():
+    assert check_address(RECORD, Address(street="123 Oak Avenue")).partly
+
+
+def test_nothing_that_fits_is_not_partly_right():
+    heard = Address(street="45 N Oak Ave", city="Dallas", state="TX", zip="75001")
+    check = check_address(RECORD, heard)
+    assert check.status == AddressStatus.MISMATCH
+    assert not check.partly
+    assert not check_address(RECORD, Address()).partly

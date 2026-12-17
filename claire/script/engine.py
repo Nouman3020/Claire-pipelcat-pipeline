@@ -27,6 +27,7 @@ from claire.domain.models import (
 from claire.matching.address import (
     PARTS,
     Address,
+    AddressCheck,
     AddressSlots,
     AddressStatus,
     address_from_parts,
@@ -417,6 +418,8 @@ class CustomerEngine:
             self._flag(f"address_optional_mismatch:{part}")
         if check.status == AddressStatus.MATCH:
             return self._positive(q)
+        if check.partly and not self._full_asked:
+            return self._ask_full_address(check)
         if check.status == AddressStatus.NEED_MORE:
             return self._ask_missing(q, check.missing)
         self._mismatches += 1
@@ -428,6 +431,17 @@ class CustomerEngine:
         words = P.list_words([P.PART_WORDS[p] for p in check.mismatched])
         again = P.ADDRESS_REPEAT if self._mismatches == 1 else P.ADDRESS_REPEAT_SLOW
         return self._ask(again.format(parts=words))
+
+    def _ask_full_address(self, check: AddressCheck) -> Step:
+        """Part of the answer fits the record: ask once, free, for the full address by its
+        required parts. Parts already right are kept; this ask counts as the ask for every
+        part still needed, so asking for the same parts again is one of the tries."""
+        self._full_asked = True
+        self._slots.clear(check.mismatched)
+        needed = set(check.missing) | set(check.mismatched)
+        self._last_missing = [p for p in PARTS if p in needed]
+        words = P.list_words([P.PART_WORDS[p] for p in self.s.address_required])
+        return self._ask(P.ADDRESS_ASK_FULL.format(parts=words))
 
     def _ask_missing(self, q: Question, missing: list[str]) -> Step:
         """Ask for the required parts not heard yet. The first ask for a set of parts is free;
@@ -595,6 +609,7 @@ class CustomerEngine:
         self._slots = AddressSlots()
         self._heard_all = AddressSlots()
         self._last_missing: list[str] | None = None
+        self._full_asked = False
         self._asked_text = ""
         self._last_say = ""
 
