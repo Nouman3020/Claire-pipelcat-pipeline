@@ -266,7 +266,7 @@ async def test_agent_id_invalid_then_valid() -> None:
     fm = _flow(tpv, client_id=161)
     result, node = await submit_agent_id({"agent_id": "AB1", "confirmed": True}, fm)
     assert result == {"status": "invalid"}
-    assert _spoken(node) == AGENT_SPELL
+    assert _spoken(node) == NOT_FOUND.format(field="Agent ID")  # no letter hint on the first miss
     result, node = await submit_agent_id({"agent_id": "AB2", "confirmed": True}, fm)
     assert result == {"status": "ok"}
     assert fm.state["agent_id"] == "AB2"
@@ -571,7 +571,7 @@ async def test_invalid_value_never_acks_and_calls_tpv_once() -> None:
     _, lead = await _release_lead(fm)
     expected = {
         "Client ID": NOT_FOUND.format(field="Client ID"),
-        "Agent ID": AGENT_SPELL,
+        "Agent ID": NOT_FOUND.format(field="Agent ID"),
         "Lead Reference": LEAD_GROUPS,
     }
     for node, field, nxt in (
@@ -735,7 +735,7 @@ async def test_three_invalid_candidates_call_tpv_three_times_and_one_attempt() -
     assert result == {"status": "invalid"}
     assert tpv.calls == [("agent", 161, "AB2"), ("agent", 161, "AB1"), ("agent", 161, "ABU")]
     assert fm.state["attempts"]["agent_id"] == 1
-    assert _spoken(node) == AGENT_SPELL
+    assert _spoken(node) == NOT_FOUND.format(field="Agent ID")
     assert "Got it." not in _spoken(node)
 
 
@@ -1205,3 +1205,37 @@ def test_keyterms_leave_out_name_fields_that_differ_from_the_full_name() -> None
     terms = enrollment_keyterms(load_lead(body))
     assert "Maria Lopez" in terms
     assert "Priya" not in terms and "Sharma" not in terms
+
+
+@pytest.mark.asyncio
+async def test_agent_letter_hint_comes_only_after_two_misses() -> None:
+    tpv = FakeTPV([False, False, True])
+    fm = _flow(tpv, client_id=161)
+    _result, node = await submit_agent_id({"agent_id": "AB1", "confirmed": True}, fm)
+    assert _spoken(node) == NOT_FOUND.format(field="Agent ID")
+    _result, node = await submit_agent_id({"agent_id": "AB2", "confirmed": True}, fm)
+    assert _spoken(node) == AGENT_SPELL
+    result, _node = await submit_agent_id({"agent_id": "AB3", "confirmed": True}, fm)
+    assert result == {"status": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_an_agent_id_not_heard_then_not_found_gets_the_letter_hint() -> None:
+    """Two misses of any kind (not heard, then not found) before the letter hint."""
+    tpv = FakeTPV([False])
+    fm = _flow(tpv, client_id=161)
+    result, node = await submit_agent_id({"agent_id": "A#", "confirmed": True}, fm)
+    assert result == {"status": "repeat"}
+    assert AGENT_SPELL != _spoken(node)
+    result, node = await submit_agent_id({"agent_id": "AB1", "confirmed": True}, fm)
+    assert result == {"status": "invalid"}
+    assert _spoken(node) == AGENT_SPELL
+
+
+@pytest.mark.asyncio
+async def test_an_agent_id_not_heard_twice_gets_the_letter_hint() -> None:
+    fm = _flow(FakeTPV([]), client_id=161)
+    await submit_agent_id({"agent_id": "A#", "confirmed": True}, fm)
+    result, node = await submit_agent_id({"agent_id": "A#", "confirmed": True}, fm)
+    assert result == {"status": "repeat"}
+    assert _spoken(node) == AGENT_SPELL

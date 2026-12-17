@@ -76,6 +76,8 @@ AGENT_SPELL = (
     "like B as in Bravo, T as in Tango?"
 )
 _AMBIGUOUS_DIGITS = frozenset("80125")
+# The "B as in Bravo" hint only once the Agent ID has been missed this many times (any kind).
+AGENT_SPELL_AFTER = 2
 GO_ON = "Go on."
 LEAD_HOLD_S = 1.5
 LEAD_CONTINUATION_S = 1.2
@@ -582,7 +584,9 @@ async def _validate_candidates(
         problem = _id_problem(values[0], kind) or "bad"
         _log_ids(fm, kind, hearing, candidates=values)
         if problem == "bad" and all(value in _rejected(fm) for value in values if value):
-            return await _reject(fm, key, _FIELD[kind], _again(kind), _reject_line(kind, values[0]))
+            return await _reject(
+                fm, key, _FIELD[kind], _again(kind), _reject_line(fm, kind, values[0])
+            )
         return await _format_problem(fm, kind, problem)
     results = await _check_attempts(fm, kind, attempts)
     winner, reason = _choose(attempts, results)
@@ -610,7 +614,7 @@ async def _validate_candidates(
         bases = [item.value for item in attempts if item.variant == "none"]
         _remember_lead_rejection(fm, bases or [item.value for item in attempts])
     heard = next((item.value for item in attempts if item.variant == "none"), attempts[0].value)
-    return await _reject(fm, key, _FIELD[kind], _again(kind), _reject_line(kind, heard))
+    return await _reject(fm, key, _FIELD[kind], _again(kind), _reject_line(fm, kind, heard))
 
 
 def _attempts(
@@ -732,14 +736,27 @@ def _remember_invalid(
             rejected.add(attempt.value)
 
 
-def _reject_line(kind: str, heard: str) -> str:
+def _reject_line(fm: FlowManager, kind: str, heard: str) -> str:
     if kind == "lead":
         return LEAD_GROUPS
-    if kind == "agent" and (
-        any(char.isalpha() for char in heard) or any(char in _AMBIGUOUS_DIGITS for char in heard)
+    if (
+        kind == "agent"
+        and _agent_misses(fm) + 1 >= AGENT_SPELL_AFTER
+        and (
+            any(char.isalpha() for char in heard)
+            or any(char in _AMBIGUOUS_DIGITS for char in heard)
+        )
     ):
         return AGENT_SPELL
     return NOT_FOUND.format(field=_FIELD[kind])
+
+
+def _agent_misses(fm: FlowManager) -> int:
+    """Agent ID misses so far: not found by TPV360 plus not heard as an ID."""
+    key = _KEY["agent"]
+    found = int((fm.state.get("attempts") or {}).get(key, 0))
+    heard = int((fm.state.get("format_misses") or {}).get(key, 0))
+    return found + heard
 
 
 def _log_variant(fm: FlowManager, variant: str) -> None:
@@ -1111,7 +1128,10 @@ def _again(kind: str) -> Callable[[str], NodeConfig]:
 async def _format_problem(fm: FlowManager, kind: str, problem: str) -> NodeResult:
     label = _FIELD[kind]
     phrase = {"empty": NOT_CAUGHT, "short": TOO_SHORT, "bad": NOT_HEARD}[problem]
-    return await _format_miss(fm, _KEY[kind], label, _again(kind), phrase.format(field=label))
+    text = phrase.format(field=label)
+    if kind == "agent" and problem != "empty" and _agent_misses(fm) + 1 >= AGENT_SPELL_AFTER:
+        text = AGENT_SPELL
+    return await _format_miss(fm, _KEY[kind], label, _again(kind), text)
 
 
 def _id_problem(value: str, kind: str) -> str | None:
